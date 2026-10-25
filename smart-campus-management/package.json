@@ -1,0 +1,22 @@
+{
+  "name": "smart-campus-management-system",
+  "version": "1.0.0",
+  "description": "Smart Campus Management System - Complete Full Stack Web Application",
+  "scripts": {
+    "start:backend": "cd backend && npm start",
+    "start:frontend": "cd frontend && npm run dev",
+    "seed": "cd backend && npm run seed",
+    "build": "cd frontend && npm run build"
+  },
+  "keywords": [
+    "smart-campus",
+    "react",
+    "nodejs",
+    "mysql",
+    "mongodb",
+    "jwt",
+    "full-stack"
+  ],
+  "author": "Smart Campus Engineering Team",
+  "license": "ISC"
+}
