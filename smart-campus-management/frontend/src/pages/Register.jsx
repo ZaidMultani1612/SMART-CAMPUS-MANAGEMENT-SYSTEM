@@ -271,9 +271,19 @@ const Register = () => {
               value={departmentId}
               onChange={(e) => setDepartmentId(e.target.value)}
               required
+              style={{ color: '#0f172a', backgroundColor: '#ffffff' }}
             >
+              {departments.length === 0 && (
+                <option value="">Loading departments...</option>
+              )}
               {departments.map((d) => (
-                <option key={d.id} value={d.id}>{d.department_name}</option>
+                <option
+                  key={d.id}
+                  value={d.id}
+                  style={{ color: '#0f172a', backgroundColor: '#ffffff' }}
+                >
+                  {d.department_name}
+                </option>
               ))}
             </select>
           </div>

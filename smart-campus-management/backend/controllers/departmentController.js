@@ -1,27 +1,24 @@
-const { query } = require('../config/mysql');
+const { Department, UserModel, Subject } = require('../models/collections');
+const { nextId } = require('../models/Counter');
 const { ActivityLogService } = require('../models/ActivityLog');
+const { toPlain, byId } = require('../utils/serialize');
 
-/**
- * @desc    Get all departments with student & faculty counts
- * @route   GET /api/departments
- * @access  Public / Private
- */
 const getDepartments = async (req, res) => {
   try {
-    const sql = `
-      SELECT 
-        d.*,
-        (SELECT COUNT(*) FROM users WHERE department_id = d.id AND role = 'student' AND status = 'active') as student_count,
-        (SELECT COUNT(*) FROM users WHERE department_id = d.id AND role = 'faculty' AND status = 'active') as faculty_count,
-        (SELECT COUNT(*) FROM subjects WHERE department_id = d.id) as subject_count
-      FROM departments d
-      ORDER BY d.department_name ASC
-    `;
-    const departments = await query(sql);
+    const departments = await Department.find().sort({ department_name: 1 }).lean();
+    const users = await UserModel.find({ status: 'active' }).lean();
+    const subjects = await Subject.find().lean();
+
+    const rows = departments.map((d) => ({
+      ...toPlain(d),
+      student_count: users.filter((u) => u.department_id === d.id && u.role === 'student').length,
+      faculty_count: users.filter((u) => u.department_id === d.id && u.role === 'faculty').length,
+      subject_count: subjects.filter((s) => s.department_id === d.id).length
+    }));
 
     return res.status(200).json({
       success: true,
-      departments
+      departments: rows
     });
   } catch (error) {
     console.error('getDepartments error:', error);
@@ -29,11 +26,6 @@ const getDepartments = async (req, res) => {
   }
 };
 
-/**
- * @desc    Create department (Admin)
- * @route   POST /api/departments
- * @access  Private (Admin)
- */
 const createDepartment = async (req, res) => {
   try {
     const { department_name, department_code, description, head_of_department } = req.body;
@@ -45,7 +37,9 @@ const createDepartment = async (req, res) => {
       });
     }
 
-    const [existing] = await query('SELECT id FROM departments WHERE department_code = ?', [department_code.trim().toUpperCase()]);
+    const existing = await Department.findOne({
+      department_code: department_code.trim().toUpperCase()
+    }).lean();
     if (existing) {
       return res.status(400).json({
         success: false,
@@ -53,16 +47,14 @@ const createDepartment = async (req, res) => {
       });
     }
 
-    const sql = `
-      INSERT INTO departments (department_name, department_code, description, head_of_department)
-      VALUES (?, ?, ?, ?)
-    `;
-    const result = await query(sql, [
-      department_name.trim(),
-      department_code.trim().toUpperCase(),
-      description ? description.trim() : null,
-      head_of_department ? head_of_department.trim() : null
-    ]);
+    const departmentId = await nextId('departments');
+    await Department.create({
+      id: departmentId,
+      department_name: department_name.trim(),
+      department_code: department_code.trim().toUpperCase(),
+      description: description ? description.trim() : null,
+      head_of_department: head_of_department ? head_of_department.trim() : null
+    });
 
     await ActivityLogService.log({
       userId: req.user.id,
@@ -75,7 +67,7 @@ const createDepartment = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: 'Department created successfully.',
-      departmentId: result.insertId
+      departmentId
     });
   } catch (error) {
     console.error('createDepartment error:', error);
@@ -83,26 +75,21 @@ const createDepartment = async (req, res) => {
   }
 };
 
-/**
- * @desc    Update department (Admin)
- * @route   PUT /api/departments/:id
- * @access  Private (Admin)
- */
 const updateDepartment = async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const { department_name, department_code, description, head_of_department } = req.body;
 
-    const [existing] = await query('SELECT * FROM departments WHERE id = ?', [id]);
+    const existing = await Department.findOne({ id }).lean();
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Department not found.' });
     }
 
     if (department_code && department_code.trim().toUpperCase() !== existing.department_code) {
-      const [dup] = await query('SELECT id FROM departments WHERE department_code = ? AND id != ?', [
-        department_code.trim().toUpperCase(),
-        id
-      ]);
+      const dup = await Department.findOne({
+        department_code: department_code.trim().toUpperCase(),
+        id: { $ne: id }
+      }).lean();
       if (dup) {
         return res.status(400).json({
           success: false,
@@ -111,18 +98,20 @@ const updateDepartment = async (req, res) => {
       }
     }
 
-    const sql = `
-      UPDATE departments
-      SET department_name = ?, department_code = ?, description = ?, head_of_department = ?
-      WHERE id = ?
-    `;
-    await query(sql, [
-      department_name ? department_name.trim() : existing.department_name,
-      department_code ? department_code.trim().toUpperCase() : existing.department_code,
-      description !== undefined ? description : existing.description,
-      head_of_department !== undefined ? head_of_department : existing.head_of_department,
-      id
-    ]);
+    await Department.updateOne(
+      { id },
+      {
+        $set: {
+          department_name: department_name ? department_name.trim() : existing.department_name,
+          department_code: department_code
+            ? department_code.trim().toUpperCase()
+            : existing.department_code,
+          description: description !== undefined ? description : existing.description,
+          head_of_department:
+            head_of_department !== undefined ? head_of_department : existing.head_of_department
+        }
+      }
+    );
 
     return res.status(200).json({
       success: true,
@@ -134,32 +123,27 @@ const updateDepartment = async (req, res) => {
   }
 };
 
-/**
- * @desc    Delete department (Admin - only when no related records exist)
- * @route   DELETE /api/departments/:id
- * @access  Private (Admin)
- */
 const deleteDepartment = async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
 
-    const [userCount] = await query('SELECT COUNT(*) as count FROM users WHERE department_id = ?', [id]);
-    if (userCount && userCount.count > 0) {
+    const userCount = await UserModel.countDocuments({ department_id: id });
+    if (userCount > 0) {
       return res.status(400).json({
         success: false,
-        message: `Cannot delete department: ${userCount.count} student(s) or faculty are assigned to it.`
+        message: `Cannot delete department: ${userCount} student(s) or faculty are assigned to it.`
       });
     }
 
-    const [subCount] = await query('SELECT COUNT(*) as count FROM subjects WHERE department_id = ?', [id]);
-    if (subCount && subCount.count > 0) {
+    const subCount = await Subject.countDocuments({ department_id: id });
+    if (subCount > 0) {
       return res.status(400).json({
         success: false,
-        message: `Cannot delete department: ${subCount.count} academic subject(s) are associated with it.`
+        message: `Cannot delete department: ${subCount} academic subject(s) are associated with it.`
       });
     }
 
-    await query('DELETE FROM departments WHERE id = ?', [id]);
+    await Department.deleteOne({ id });
 
     await ActivityLogService.log({
       userId: req.user.id,
@@ -179,44 +163,34 @@ const deleteDepartment = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get subjects for a department or all subjects
- * @route   GET /api/departments/subjects
- * @access  Private
- */
 const getSubjects = async (req, res) => {
   try {
     const { department_id, semester } = req.query;
+    const filter = {};
+    if (department_id) filter.department_id = Number(department_id);
+    if (semester) filter.semester = Number(semester);
 
-    let sql = `
-      SELECT 
-        s.*,
-        d.department_name,
-        d.department_code,
-        f.full_name as faculty_name,
-        f.email as faculty_email
-      FROM subjects s
-      JOIN departments d ON s.department_id = d.id
-      LEFT JOIN users f ON s.faculty_id = f.id
-      WHERE 1=1
-    `;
-    const params = [];
+    const subjects = await Subject.find(filter)
+      .sort({ department_id: 1, semester: 1, subject_code: 1 })
+      .lean();
+    const depts = await Department.find({ id: { $in: subjects.map((s) => s.department_id) } }).lean();
+    const faculty = await UserModel.find({ id: { $in: subjects.map((s) => s.faculty_id).filter(Boolean) } })
+      .select('id full_name email')
+      .lean();
+    const dMap = byId(depts);
+    const fMap = byId(faculty);
 
-    if (department_id) {
-      sql += ` AND s.department_id = ?`;
-      params.push(department_id);
-    }
-    if (semester) {
-      sql += ` AND s.semester = ?`;
-      params.push(semester);
-    }
-
-    sql += ` ORDER BY s.department_id ASC, s.semester ASC, s.subject_code ASC`;
-    const subjects = await query(sql, params);
+    const rows = subjects.map((s) => ({
+      ...toPlain(s),
+      department_name: dMap[s.department_id] ? dMap[s.department_id].department_name : null,
+      department_code: dMap[s.department_id] ? dMap[s.department_id].department_code : null,
+      faculty_name: s.faculty_id && fMap[s.faculty_id] ? fMap[s.faculty_id].full_name : null,
+      faculty_email: s.faculty_id && fMap[s.faculty_id] ? fMap[s.faculty_id].email : null
+    }));
 
     return res.status(200).json({
       success: true,
-      subjects
+      subjects: rows
     });
   } catch (error) {
     console.error('getSubjects error:', error);

@@ -1,74 +1,70 @@
-const { query } = require('../config/mysql');
+const {
+  UserModel,
+  Department,
+  Event,
+  EventRegistration,
+  Assignment,
+  AssignmentSubmission,
+  Attendance
+} = require('../models/collections');
+const { byId, monthLabel } = require('../utils/serialize');
 
-/**
- * @desc    Get aggregated analytics & reports for Administrator
- * @route   GET /api/admin/reports
- * @access  Private (Admin)
- */
 const getReports = async (req, res) => {
   try {
     const { department_id, semester, start_date, end_date } = req.query;
 
-    // 1. Core Counts
-    const [counts] = await query(`
-      SELECT 
-        (SELECT COUNT(*) FROM users WHERE role = 'student' AND status = 'active') as total_students,
-        (SELECT COUNT(*) FROM users WHERE role = 'faculty' AND status = 'active') as total_faculty,
-        (SELECT COUNT(*) FROM departments) as total_departments,
-        (SELECT COUNT(*) FROM events) as total_events,
-        (SELECT COUNT(*) FROM assignments) as total_assignments,
-        (SELECT COUNT(*) FROM assignment_submissions) as total_submissions
-    `);
+    const totalStudents = await UserModel.countDocuments({ role: 'student', status: 'active' });
+    const totalFaculty = await UserModel.countDocuments({ role: 'faculty', status: 'active' });
+    const totalDepartments = await Department.countDocuments();
+    const totalEvents = await Event.countDocuments();
+    const totalAssignments = await Assignment.countDocuments();
 
-    // 2. Department-wise Student & Faculty distribution (For Bar/Pie Chart)
-    const deptDistribution = await query(`
-      SELECT 
-        d.id,
-        d.department_name,
-        d.department_code,
-        SUM(CASE WHEN u.role = 'student' THEN 1 ELSE 0 END) as student_count,
-        SUM(CASE WHEN u.role = 'faculty' THEN 1 ELSE 0 END) as faculty_count
-      FROM departments d
-      LEFT JOIN users u ON d.id = u.department_id AND u.status = 'active'
-      GROUP BY d.id, d.department_name, d.department_code
-      ORDER BY student_count DESC
-    `);
+    const departments = await Department.find().lean();
+    const users = await UserModel.find({ status: 'active' }).lean();
+    const deptDistribution = departments
+      .map((d) => ({
+        id: d.id,
+        department_name: d.department_name,
+        department_code: d.department_code,
+        student_count: users.filter((u) => u.department_id === d.id && u.role === 'student').length,
+        faculty_count: users.filter((u) => u.department_id === d.id && u.role === 'faculty').length
+      }))
+      .sort((a, b) => b.student_count - a.student_count);
 
-    // 3. Attendance Overview & Rates by Department
-    let attDeptSql = `
-      SELECT 
-        d.department_code,
-        d.department_name,
-        COUNT(a.id) as total_marked,
-        SUM(CASE WHEN a.status = 'Present' THEN 1 ELSE 0 END) as present_count,
-        SUM(CASE WHEN a.status = 'Absent' THEN 1 ELSE 0 END) as absent_count,
-        SUM(CASE WHEN a.status = 'Late' THEN 1 ELSE 0 END) as late_count
-      FROM departments d
-      JOIN users u ON d.id = u.department_id
-      JOIN attendance a ON u.id = a.student_id
-      WHERE 1=1
-    `;
-    const attParams = [];
-    if (department_id) {
-      attDeptSql += ` AND d.id = ?`;
-      attParams.push(department_id);
+    let attUsers = users;
+    if (department_id) attUsers = attUsers.filter((u) => u.department_id === Number(department_id));
+    if (semester) attUsers = attUsers.filter((u) => u.semester === Number(semester));
+    const attUserIds = attUsers.map((u) => u.id);
+    const attFilter = { student_id: { $in: attUserIds } };
+    if (start_date || end_date) {
+      attFilter.attendance_date = {};
+      if (start_date) attFilter.attendance_date.$gte = start_date;
+      if (end_date) attFilter.attendance_date.$lte = end_date;
     }
-    if (semester) {
-      attDeptSql += ` AND u.semester = ?`;
-      attParams.push(semester);
+    const attRows = attUserIds.length ? await Attendance.find(attFilter).lean() : [];
+    const userMap = byId(users);
+    const grouped = {};
+    for (const a of attRows) {
+      const stu = userMap[a.student_id];
+      if (!stu || !stu.department_id) continue;
+      const dept = departments.find((d) => d.id === stu.department_id);
+      if (!dept) continue;
+      if (!grouped[dept.id]) {
+        grouped[dept.id] = {
+          department_code: dept.department_code,
+          department_name: dept.department_name,
+          total_marked: 0,
+          present_count: 0,
+          absent_count: 0,
+          late_count: 0
+        };
+      }
+      grouped[dept.id].total_marked += 1;
+      if (a.status === 'Present') grouped[dept.id].present_count += 1;
+      if (a.status === 'Absent') grouped[dept.id].absent_count += 1;
+      if (a.status === 'Late') grouped[dept.id].late_count += 1;
     }
-    if (start_date) {
-      attDeptSql += ` AND a.attendance_date >= ?`;
-      attParams.push(start_date);
-    }
-    if (end_date) {
-      attDeptSql += ` AND a.attendance_date <= ?`;
-      attParams.push(end_date);
-    }
-    attDeptSql += ` GROUP BY d.id, d.department_code, d.department_name`;
-    const attendanceDept = await query(attDeptSql, attParams);
-
-    const attendanceSummary = attendanceDept.map(item => {
+    const attendanceSummary = Object.values(grouped).map((item) => {
       const tot = Number(item.total_marked);
       const pres = Number(item.present_count);
       return {
@@ -77,54 +73,64 @@ const getReports = async (req, res) => {
       };
     });
 
-    // 4. Assignment Completion Summary (Reviewed vs Submitted vs Pending)
-    const [assignOverview] = await query(`
-      SELECT 
-        (SELECT COUNT(*) FROM assignments) as total_assignments,
-        SUM(CASE WHEN sub.status = 'Reviewed' THEN 1 ELSE 0 END) as reviewed_count,
-        SUM(CASE WHEN sub.status = 'Submitted' THEN 1 ELSE 0 END) as submitted_count,
-        SUM(CASE WHEN sub.status = 'Pending' OR sub.id IS NULL THEN 1 ELSE 0 END) as pending_count
-      FROM assignments a
-      LEFT JOIN assignment_submissions sub ON a.id = sub.assignment_id
-    `);
+    const assignments = await Assignment.find().lean();
+    const submissions = await AssignmentSubmission.find().lean();
+    const assignOverview = {
+      reviewed: submissions.filter((s) => s.status === 'Reviewed').length,
+      submitted: submissions.filter((s) => s.status === 'Submitted').length,
+      pending:
+        assignments.filter((a) => !submissions.some((s) => s.assignment_id === a.id)).length +
+        submissions.filter((s) => s.status === 'Pending').length
+    };
 
-    // 5. Monthly Event & Registration Trend
-    const monthlyEvents = await query(`
-      SELECT 
-        DATE_FORMAT(e.event_date, '%b %Y') as month,
-        COUNT(DISTINCT e.id) as events_count,
-        COUNT(r.id) as registrations_count
-      FROM events e
-      LEFT JOIN event_registrations r ON e.id = r.event_id AND r.status = 'Registered'
-      GROUP BY DATE_FORMAT(e.event_date, '%b %Y'), YEAR(e.event_date), MONTH(e.event_date)
-      ORDER BY YEAR(e.event_date) ASC, MONTH(e.event_date) ASC
-    `);
+    const events = await Event.find().lean();
+    const regs = await EventRegistration.find({ status: 'Registered' }).lean();
+    const monthMap = {};
+    for (const e of events) {
+      const label = monthLabel(e.event_date);
+      if (!monthMap[label]) {
+        monthMap[label] = {
+          month: label,
+          events_count: 0,
+          registrations_count: 0,
+          sortKey: e.event_date
+        };
+      }
+      monthMap[label].events_count += 1;
+      monthMap[label].registrations_count += regs.filter((r) => r.event_id === e.id).length;
+    }
+    const monthlyEvents = Object.values(monthMap).sort((a, b) => String(a.sortKey).localeCompare(String(b.sortKey)))
+      .map(({ sortKey, ...rest }) => rest);
 
-    // 6. Recent Registrations (Students & Faculty)
-    const recentRegistrations = await query(`
-      SELECT u.id, u.full_name, u.email, u.role, u.student_id, u.faculty_id, u.created_at, d.department_name
-      FROM users u
-      LEFT JOIN departments d ON u.department_id = d.id
-      ORDER BY u.created_at DESC
-      LIMIT 6
-    `);
+    const recentUsers = await UserModel.find()
+      .select('-password_hash')
+      .sort({ created_at: -1 })
+      .limit(6)
+      .lean();
+    const dMap = byId(departments);
+    const recentRegistrations = recentUsers.map((u) => ({
+      id: u.id,
+      full_name: u.full_name,
+      email: u.email,
+      role: u.role,
+      student_id: u.student_id,
+      faculty_id: u.faculty_id,
+      created_at: u.created_at,
+      department_name: u.department_id && dMap[u.department_id] ? dMap[u.department_id].department_name : null
+    }));
 
     return res.status(200).json({
       success: true,
       counts: {
-        totalStudents: Number(counts?.total_students || 0),
-        totalFaculty: Number(counts?.total_faculty || 0),
-        totalDepartments: Number(counts?.total_departments || 0),
-        totalEvents: Number(counts?.total_events || 0),
-        totalAssignments: Number(counts?.total_assignments || 0)
+        totalStudents,
+        totalFaculty,
+        totalDepartments,
+        totalEvents,
+        totalAssignments
       },
       deptDistribution,
       attendanceSummary,
-      assignOverview: {
-        reviewed: Number(assignOverview?.reviewed_count || 0),
-        submitted: Number(assignOverview?.submitted_count || 0),
-        pending: Number(assignOverview?.pending_count || 0)
-      },
+      assignOverview,
       monthlyEvents,
       recentRegistrations
     });

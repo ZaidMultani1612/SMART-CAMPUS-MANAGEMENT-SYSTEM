@@ -194,7 +194,7 @@ const Home = () => {
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
               <Database size={16} color="var(--primary)" />
-              <span>MySQL & MongoDB</span>
+              <span>MongoDB</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
               <ShieldCheck size={16} color="var(--secondary)" />
@@ -352,19 +352,19 @@ const Home = () => {
             boxShadow: 'var(--shadow-md)'
           }}>
             <h3 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Layers size={20} color="var(--primary)" /> Dual Database Integration
+              <Layers size={20} color="var(--primary)" /> MongoDB Data Platform
             </h3>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', fontSize: '0.875rem' }}>
               <div style={{ background: '#f8fafc', padding: '1rem', borderRadius: 'var(--radius-md)' }}>
-                <strong style={{ color: '#0f172a' }}>MySQL Relational Engine:</strong>
+                <strong style={{ color: '#0f172a' }}>Academic collections:</strong>
                 <p style={{ color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                  Enforces strict foreign keys, transactional integrity, and unique constraints for users, departments, subjects, attendance, assignments, and events.
+                  Unique indexes and numeric IDs for users, departments, subjects, attendance, assignments, and events.
                 </p>
               </div>
               <div style={{ background: '#f8fafc', padding: '1rem', borderRadius: 'var(--radius-md)' }}>
-                <strong style={{ color: '#0f172a' }}>MongoDB Flexible Document Store:</strong>
+                <strong style={{ color: '#0f172a' }}>Campus activity documents:</strong>
                 <p style={{ color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                  Houses student feedback ratings, event ratings, activity logs, and real-time user notification documents.
+                  Student feedback ratings, activity logs, and real-time user notification documents.
                 </p>
               </div>
             </div>

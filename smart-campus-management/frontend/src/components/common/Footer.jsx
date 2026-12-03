@@ -48,8 +48,8 @@ const Footer = () => {
           <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.5rem', fontSize: '0.875rem' }}>
             <li>React.js & Vite Single Page App</li>
             <li>Node.js & Express RESTful API</li>
-            <li>MySQL Relational Schema (InnoDB)</li>
-            <li>MongoDB Document Feedback & Logs</li>
+            <li>MongoDB (Mongoose collections)</li>
+            <li>Feedback, notifications & activity logs</li>
             <li>JWT & Bcrypt Security Layer</li>
           </ul>
         </div>

@@ -1,14 +1,21 @@
-const { query } = require('../config/mysql');
 const User = require('../models/User');
+const {
+  Subject,
+  Attendance,
+  Assignment,
+  AssignmentSubmission,
+  Event,
+  EventRegistration,
+  Announcement,
+  UserModel,
+  Department
+} = require('../models/collections');
+const { nextId } = require('../models/Counter');
 const { FeedbackService } = require('../models/Feedback');
 const { ActivityLogService } = require('../models/ActivityLog');
 const { NotificationService } = require('../models/Notification');
+const { toPlain, todayStr, byId } = require('../utils/serialize');
 
-/**
- * @desc    Get student profile
- * @route   GET /api/students/profile
- * @access  Private (Student)
- */
 const getProfile = async (req, res) => {
   try {
     const student = await User.findById(req.user.id);
@@ -22,11 +29,6 @@ const getProfile = async (req, res) => {
   }
 };
 
-/**
- * @desc    Update student profile (phone, avatar only)
- * @route   PUT /api/students/profile
- * @access  Private (Student)
- */
 const updateProfile = async (req, res) => {
   try {
     const { phone, avatar } = req.body;
@@ -58,45 +60,22 @@ const updateProfile = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get comprehensive student dashboard data
- * @route   GET /api/students/dashboard
- * @access  Private (Student)
- */
 const getDashboard = async (req, res) => {
   try {
     const studentId = req.user.id;
     const departmentId = req.user.department_id;
     const semester = req.user.semester;
 
-    // 1. Attendance Summary
-    const attendanceSql = `
-      SELECT 
-        COUNT(*) as total_classes,
-        SUM(CASE WHEN status = 'Present' THEN 1 ELSE 0 END) as attended_classes
-      FROM attendance
-      WHERE student_id = ?
-    `;
-    const [attStats] = await query(attendanceSql, [studentId]);
-    const totalClasses = Number(attStats?.total_classes || 0);
-    const attendedClasses = Number(attStats?.attended_classes || 0);
+    const attendanceRows = await Attendance.find({ student_id: studentId }).lean();
+    const totalClasses = attendanceRows.length;
+    const attendedClasses = attendanceRows.filter((a) => a.status === 'Present').length;
     const attendancePercentage = totalClasses > 0 ? Math.round((attendedClasses / totalClasses) * 100) : 100;
 
-    // 2. Subject-wise attendance for chart
-    const subAttSql = `
-      SELECT 
-        s.id, s.subject_name, s.subject_code,
-        COUNT(a.id) as total,
-        SUM(CASE WHEN a.status = 'Present' THEN 1 ELSE 0 END) as attended
-      FROM subjects s
-      LEFT JOIN attendance a ON s.id = a.subject_id AND a.student_id = ?
-      WHERE s.department_id = ? AND s.semester = ?
-      GROUP BY s.id, s.subject_name, s.subject_code
-    `;
-    const subjectAttendance = await query(subAttSql, [studentId, departmentId, semester]);
-    const chartAttendance = subjectAttendance.map(sub => {
-      const tot = Number(sub.total);
-      const att = Number(sub.attended);
+    const subjects = await Subject.find({ department_id: departmentId, semester }).lean();
+    const chartAttendance = subjects.map((sub) => {
+      const rows = attendanceRows.filter((a) => a.subject_id === sub.id);
+      const tot = rows.length;
+      const att = rows.filter((a) => a.status === 'Present').length;
       return {
         subject: sub.subject_code,
         subject_name: sub.subject_name,
@@ -106,60 +85,90 @@ const getDashboard = async (req, res) => {
       };
     });
 
-    // 3. Assignments Summary
-    const assignStatsSql = `
-      SELECT 
-        COUNT(a.id) as total_assignments,
-        COUNT(sub.id) as submitted_count,
-        SUM(CASE WHEN sub.status = 'Reviewed' THEN 1 ELSE 0 END) as reviewed_count
-      FROM assignments a
-      LEFT JOIN assignment_submissions sub ON a.id = sub.assignment_id AND sub.student_id = ?
-      WHERE a.department_id = ?
-    `;
-    const [assignStats] = await query(assignStatsSql, [studentId, departmentId]);
-    const totalAssignments = Number(assignStats?.total_assignments || 0);
-    const submittedCount = Number(assignStats?.submitted_count || 0);
+    const assignments = await Assignment.find({ department_id: departmentId }).lean();
+    const submissions = await AssignmentSubmission.find({
+      student_id: studentId,
+      assignment_id: { $in: assignments.map((a) => a.id) }
+    }).lean();
+    const submittedCount = submissions.length;
+    const totalAssignments = assignments.length;
     const pendingAssignments = Math.max(0, totalAssignments - submittedCount);
     const completedAssignments = submittedCount;
 
-    // 4. Upcoming Assignments (Top 4)
-    const upcomingAssignmentsSql = `
-      SELECT a.id, a.title, a.due_date, a.status, s.subject_name, s.subject_code,
-             sub.status as submission_status, sub.submission_date, sub.marks
-      FROM assignments a
-      JOIN subjects s ON a.subject_id = s.id
-      LEFT JOIN assignment_submissions sub ON a.id = sub.assignment_id AND sub.student_id = ?
-      WHERE a.department_id = ? AND a.due_date >= NOW()
-      ORDER BY a.due_date ASC
-      LIMIT 4
-    `;
-    const upcomingAssignments = await query(upcomingAssignmentsSql, [studentId, departmentId]);
+    const now = new Date();
+    const subjectMap = byId(await Subject.find({ id: { $in: assignments.map((a) => a.subject_id) } }).lean());
+    const upcomingAssignments = assignments
+      .filter((a) => new Date(a.due_date) >= now)
+      .sort((a, b) => new Date(a.due_date) - new Date(b.due_date))
+      .slice(0, 4)
+      .map((a) => {
+        const sub = submissions.find((s) => s.assignment_id === a.id);
+        const subj = subjectMap[a.subject_id];
+        return {
+          id: a.id,
+          title: a.title,
+          due_date: a.due_date,
+          status: a.status,
+          subject_name: subj ? subj.subject_name : null,
+          subject_code: subj ? subj.subject_code : null,
+          submission_status: sub ? sub.status : null,
+          submission_date: sub ? sub.submission_date : null,
+          marks: sub ? sub.marks : null
+        };
+      });
 
-    // 5. Upcoming Events (Top 4)
-    const eventsSql = `
-      SELECT e.*, 
-             u.full_name as organizer_name,
-             (SELECT COUNT(*) FROM event_registrations WHERE event_id = e.id AND status = 'Registered') as registered_count,
-             (SELECT COUNT(*) FROM event_registrations WHERE event_id = e.id AND student_id = ? AND status = 'Registered') as is_registered
-      FROM events e
-      JOIN users u ON e.organizer_id = u.id
-      WHERE e.event_date >= CURDATE()
-      ORDER BY e.event_date ASC
-      LIMIT 4
-    `;
-    const upcomingEvents = await query(eventsSql, [studentId]);
+    const today = todayStr();
+    const upcomingEventDocs = await Event.find({ event_date: { $gte: today } })
+      .sort({ event_date: 1 })
+      .limit(4)
+      .lean();
+    const organizers = await UserModel.find({
+      id: { $in: upcomingEventDocs.map((e) => e.organizer_id) }
+    })
+      .select('id full_name')
+      .lean();
+    const orgMap = byId(organizers);
+    const upcomingEvents = await Promise.all(
+      upcomingEventDocs.map(async (e) => {
+        const registered_count = await EventRegistration.countDocuments({
+          event_id: e.id,
+          status: 'Registered'
+        });
+        const is_registered = await EventRegistration.countDocuments({
+          event_id: e.id,
+          student_id: studentId,
+          status: 'Registered'
+        });
+        return {
+          ...toPlain(e),
+          organizer_name: orgMap[e.organizer_id] ? orgMap[e.organizer_id].full_name : null,
+          registered_count,
+          is_registered
+        };
+      })
+    );
 
-    // 6. Recent Announcements (Top 4)
-    const announcementsSql = `
-      SELECT a.*, u.full_name as author_name, d.department_name
-      FROM announcements a
-      JOIN users u ON a.author_id = u.id
-      LEFT JOIN departments d ON a.department_id = d.id
-      WHERE a.department_id IS NULL OR a.department_id = ?
-      ORDER BY a.published_at DESC
-      LIMIT 4
-    `;
-    const recentAnnouncements = await query(announcementsSql, [departmentId]);
+    const announcementDocs = await Announcement.find({
+      $or: [{ department_id: null }, { department_id: departmentId }]
+    })
+      .sort({ published_at: -1 })
+      .limit(4)
+      .lean();
+    const authors = await UserModel.find({
+      id: { $in: announcementDocs.map((a) => a.author_id) }
+    })
+      .select('id full_name')
+      .lean();
+    const depts = await Department.find({
+      id: { $in: announcementDocs.map((a) => a.department_id).filter(Boolean) }
+    }).lean();
+    const authorMap = byId(authors);
+    const deptMap = byId(depts);
+    const recentAnnouncements = announcementDocs.map((a) => ({
+      ...toPlain(a),
+      author_name: authorMap[a.author_id] ? authorMap[a.author_id].full_name : null,
+      department_name: a.department_id && deptMap[a.department_id] ? deptMap[a.department_id].department_name : null
+    }));
 
     return res.status(200).json({
       success: true,
@@ -185,63 +194,62 @@ const getDashboard = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get detailed subject-wise attendance for student
- * @route   GET /api/students/attendance
- * @access  Private (Student)
- */
 const getAttendance = async (req, res) => {
   try {
     const studentId = req.user.id;
     const departmentId = req.user.department_id;
     const semester = req.user.semester;
 
-    // Subjects assigned for student's department and semester
-    const sql = `
-      SELECT 
-        s.id as subject_id,
-        s.subject_name,
-        s.subject_code,
-        s.semester,
-        f.full_name as faculty_name,
-        f.email as faculty_email,
-        COUNT(a.id) as total_classes,
-        SUM(CASE WHEN a.status = 'Present' THEN 1 ELSE 0 END) as classes_attended,
-        SUM(CASE WHEN a.status = 'Absent' THEN 1 ELSE 0 END) as classes_absent,
-        SUM(CASE WHEN a.status = 'Late' THEN 1 ELSE 0 END) as classes_late
-      FROM subjects s
-      LEFT JOIN users f ON s.faculty_id = f.id
-      LEFT JOIN attendance a ON s.id = a.subject_id AND a.student_id = ?
-      WHERE s.department_id = ? AND s.semester = ?
-      GROUP BY s.id, s.subject_name, s.subject_code, s.semester, f.full_name, f.email
-    `;
-    const subjects = await query(sql, [studentId, departmentId, semester]);
+    const subjects = await Subject.find({ department_id: departmentId, semester }).lean();
+    const facultyIds = subjects.map((s) => s.faculty_id).filter(Boolean);
+    const faculty = await UserModel.find({ id: { $in: facultyIds } })
+      .select('id full_name email')
+      .lean();
+    const facultyMap = byId(faculty);
+    const attendanceRows = await Attendance.find({ student_id: studentId }).lean();
 
-    const formatted = subjects.map(item => {
-      const tot = Number(item.total_classes);
-      const att = Number(item.classes_attended);
-      const percentage = tot > 0 ? Math.round((att / tot) * 100) : 100;
+    const formatted = subjects.map((item) => {
+      const rows = attendanceRows.filter((a) => a.subject_id === item.id);
+      const tot = rows.length;
+      const att = rows.filter((a) => a.status === 'Present').length;
+      const f = facultyMap[item.faculty_id];
       return {
-        ...item,
+        subject_id: item.id,
+        subject_name: item.subject_name,
+        subject_code: item.subject_code,
+        semester: item.semester,
+        faculty_name: f ? f.full_name : null,
+        faculty_email: f ? f.email : null,
         total_classes: tot,
         classes_attended: att,
-        classes_absent: Number(item.classes_absent),
-        classes_late: Number(item.classes_late),
-        percentage
+        classes_absent: rows.filter((a) => a.status === 'Absent').length,
+        classes_late: rows.filter((a) => a.status === 'Late').length,
+        percentage: tot > 0 ? Math.round((att / tot) * 100) : 100
       };
     });
 
-    // Recent individual attendance logs
-    const historySql = `
-      SELECT a.id, a.attendance_date, a.status, s.subject_name, s.subject_code, f.full_name as faculty_name
-      FROM attendance a
-      JOIN subjects s ON a.subject_id = s.id
-      JOIN users f ON a.faculty_id = f.id
-      WHERE a.student_id = ?
-      ORDER BY a.attendance_date DESC
-      LIMIT 30
-    `;
-    const history = await query(historySql, [studentId]);
+    const historyRows = await Attendance.find({ student_id: studentId })
+      .sort({ attendance_date: -1 })
+      .limit(30)
+      .lean();
+    const histSubjects = await Subject.find({
+      id: { $in: historyRows.map((h) => h.subject_id) }
+    }).lean();
+    const histFaculty = await UserModel.find({
+      id: { $in: historyRows.map((h) => h.faculty_id) }
+    })
+      .select('id full_name')
+      .lean();
+    const hsMap = byId(histSubjects);
+    const hfMap = byId(histFaculty);
+    const history = historyRows.map((a) => ({
+      id: a.id,
+      attendance_date: a.attendance_date,
+      status: a.status,
+      subject_name: hsMap[a.subject_id] ? hsMap[a.subject_id].subject_name : null,
+      subject_code: hsMap[a.subject_id] ? hsMap[a.subject_id].subject_code : null,
+      faculty_name: hfMap[a.faculty_id] ? hfMap[a.faculty_id].full_name : null
+    }));
 
     return res.status(200).json({
       success: true,
@@ -254,40 +262,51 @@ const getAttendance = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get assignments for student
- * @route   GET /api/students/assignments
- * @access  Private (Student)
- */
 const getAssignments = async (req, res) => {
   try {
     const studentId = req.user.id;
     const departmentId = req.user.department_id;
 
-    const sql = `
-      SELECT 
-        a.id, a.title, a.description, a.due_date, a.status as assignment_status, a.created_at,
-        s.subject_name, s.subject_code,
-        f.full_name as faculty_name,
-        sub.id as submission_id,
-        sub.file_path,
-        sub.file_name,
-        sub.submission_date,
-        sub.marks,
-        sub.faculty_feedback,
-        COALESCE(sub.status, 'Pending') as submission_status
-      FROM assignments a
-      JOIN subjects s ON a.subject_id = s.id
-      JOIN users f ON a.faculty_id = f.id
-      LEFT JOIN assignment_submissions sub ON a.id = sub.assignment_id AND sub.student_id = ?
-      WHERE a.department_id = ?
-      ORDER BY a.due_date ASC
-    `;
-    const assignments = await query(sql, [studentId, departmentId]);
+    const assignments = await Assignment.find({ department_id: departmentId }).sort({ due_date: 1 }).lean();
+    const subjects = await Subject.find({ id: { $in: assignments.map((a) => a.subject_id) } }).lean();
+    const faculty = await UserModel.find({ id: { $in: assignments.map((a) => a.faculty_id) } })
+      .select('id full_name')
+      .lean();
+    const submissions = await AssignmentSubmission.find({
+      student_id: studentId,
+      assignment_id: { $in: assignments.map((a) => a.id) }
+    }).lean();
+    const sMap = byId(subjects);
+    const fMap = byId(faculty);
+    const subMap = Object.fromEntries(submissions.map((s) => [s.assignment_id, s]));
+
+    const rows = assignments.map((a) => {
+      const sub = subMap[a.id];
+      const subj = sMap[a.subject_id];
+      const fac = fMap[a.faculty_id];
+      return {
+        id: a.id,
+        title: a.title,
+        description: a.description,
+        due_date: a.due_date,
+        assignment_status: a.status,
+        created_at: a.created_at,
+        subject_name: subj ? subj.subject_name : null,
+        subject_code: subj ? subj.subject_code : null,
+        faculty_name: fac ? fac.full_name : null,
+        submission_id: sub ? sub.id : null,
+        file_path: sub ? sub.file_path : null,
+        file_name: sub ? sub.file_name : null,
+        submission_date: sub ? sub.submission_date : null,
+        marks: sub ? sub.marks : null,
+        faculty_feedback: sub ? sub.faculty_feedback : null,
+        submission_status: sub ? sub.status : 'Pending'
+      };
+    });
 
     return res.status(200).json({
       success: true,
-      assignments
+      assignments: rows
     });
   } catch (error) {
     console.error('getAssignments error:', error);
@@ -295,36 +314,36 @@ const getAssignments = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get college events for student
- * @route   GET /api/students/events
- * @access  Private (Student)
- */
 const getEvents = async (req, res) => {
   try {
     const studentId = req.user.id;
+    const events = await Event.find().sort({ event_date: 1 }).lean();
+    const users = await UserModel.find({ id: { $in: events.map((e) => e.organizer_id) } })
+      .select('id full_name')
+      .lean();
+    const depts = await Department.find({
+      id: { $in: events.map((e) => e.department_id).filter(Boolean) }
+    }).lean();
+    const regs = await EventRegistration.find({ status: 'Registered' }).lean();
+    const uMap = byId(users);
+    const dMap = byId(depts);
 
-    const sql = `
-      SELECT 
-        e.*,
-        u.full_name as organizer_name,
-        d.department_name,
-        (SELECT COUNT(*) FROM event_registrations WHERE event_id = e.id AND status = 'Registered') as registered_count,
-        (SELECT COUNT(*) FROM event_registrations WHERE event_id = e.id AND student_id = ? AND status = 'Registered') as is_registered
-      FROM events e
-      JOIN users u ON e.organizer_id = u.id
-      LEFT JOIN departments d ON e.department_id = d.id
-      ORDER BY e.event_date ASC
-    `;
-    const events = await query(sql, [studentId]);
+    const formatted = events.map((e) => {
+      const registered_count = regs.filter((r) => r.event_id === e.id).length;
+      const is_registered = regs.some((r) => r.event_id === e.id && r.student_id === studentId);
+      return {
+        ...toPlain(e),
+        organizer_name: uMap[e.organizer_id] ? uMap[e.organizer_id].full_name : null,
+        department_name: e.department_id && dMap[e.department_id] ? dMap[e.department_id].department_name : null,
+        registered_count,
+        is_registered: Boolean(is_registered),
+        spots_left: Math.max(0, e.maximum_participants - registered_count)
+      };
+    });
 
     return res.status(200).json({
       success: true,
-      events: events.map(e => ({
-        ...e,
-        is_registered: Boolean(e.is_registered),
-        spots_left: Math.max(0, e.maximum_participants - e.registered_count)
-      }))
+      events: formatted
     });
   } catch (error) {
     console.error('getEvents error:', error);
@@ -332,52 +351,38 @@ const getEvents = async (req, res) => {
   }
 };
 
-/**
- * @desc    Register for a college event
- * @route   POST /api/students/events/:eventId/register
- * @access  Private (Student)
- */
 const registerForEvent = async (req, res) => {
   try {
     const studentId = req.user.id;
     const eventId = parseInt(req.params.eventId, 10);
 
-    // 1. Verify event exists
-    const [event] = await query('SELECT * FROM events WHERE id = ?', [eventId]);
+    const event = await Event.findOne({ id: eventId }).lean();
     if (!event) {
       return res.status(404).json({ success: false, message: 'Event not found.' });
     }
 
-    // 2. Check capacity
-    const [regCount] = await query(
-      "SELECT COUNT(*) as count FROM event_registrations WHERE event_id = ? AND status = 'Registered'",
-      [eventId]
-    );
-    if (regCount.count >= event.maximum_participants) {
+    const count = await EventRegistration.countDocuments({ event_id: eventId, status: 'Registered' });
+    if (count >= event.maximum_participants) {
       return res.status(400).json({ success: false, message: 'Event capacity has been reached.' });
     }
 
-    // 3. Check duplicate registration
-    const [existing] = await query(
-      'SELECT * FROM event_registrations WHERE event_id = ? AND student_id = ?',
-      [eventId, studentId]
-    );
-
+    const existing = await EventRegistration.findOne({ event_id: eventId, student_id: studentId }).lean();
     if (existing) {
       if (existing.status === 'Registered') {
         return res.status(400).json({ success: false, message: 'You are already registered for this event.' });
-      } else {
-        // Re-activate registration
-        await query(
-          "UPDATE event_registrations SET status = 'Registered', registration_date = CURRENT_TIMESTAMP WHERE id = ?",
-          [existing.id]
-        );
       }
-    } else {
-      await query(
-        "INSERT INTO event_registrations (event_id, student_id, status) VALUES (?, ?, 'Registered')",
-        [eventId, studentId]
+      await EventRegistration.updateOne(
+        { id: existing.id },
+        { $set: { status: 'Registered', registration_date: new Date() } }
       );
+    } else {
+      await EventRegistration.create({
+        id: await nextId('event_registrations'),
+        event_id: eventId,
+        student_id: studentId,
+        status: 'Registered',
+        registration_date: new Date()
+      });
     }
 
     await NotificationService.create({
@@ -405,22 +410,17 @@ const registerForEvent = async (req, res) => {
   }
 };
 
-/**
- * @desc    Cancel event registration
- * @route   POST /api/students/events/:eventId/cancel
- * @access  Private (Student)
- */
 const cancelEventRegistration = async (req, res) => {
   try {
     const studentId = req.user.id;
     const eventId = parseInt(req.params.eventId, 10);
 
-    const result = await query(
-      "UPDATE event_registrations SET status = 'Cancelled' WHERE event_id = ? AND student_id = ? AND status = 'Registered'",
-      [eventId, studentId]
+    const result = await EventRegistration.updateOne(
+      { event_id: eventId, student_id: studentId, status: 'Registered' },
+      { $set: { status: 'Cancelled' } }
     );
 
-    if (result.affectedRows === 0) {
+    if (result.modifiedCount === 0) {
       return res.status(400).json({ success: false, message: 'No active registration found to cancel.' });
     }
 
@@ -434,31 +434,37 @@ const cancelEventRegistration = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get announcements for student
- * @route   GET /api/students/announcements
- * @access  Private (Student)
- */
 const getAnnouncements = async (req, res) => {
   try {
     const departmentId = req.user.department_id;
+    const announcements = await Announcement.find({
+      $or: [{ department_id: null }, { department_id: departmentId }]
+    })
+      .sort({ published_at: -1 })
+      .lean();
+    const users = await UserModel.find({ id: { $in: announcements.map((a) => a.author_id) } })
+      .select('id full_name role')
+      .lean();
+    const depts = await Department.find({
+      id: { $in: announcements.map((a) => a.department_id).filter(Boolean) }
+    }).lean();
+    const uMap = byId(users);
+    const dMap = byId(depts);
 
-    const sql = `
-      SELECT 
-        a.id, a.title, a.description, a.priority, a.published_at,
-        u.full_name as author_name, u.role as author_role,
-        d.department_name
-      FROM announcements a
-      JOIN users u ON a.author_id = u.id
-      LEFT JOIN departments d ON a.department_id = d.id
-      WHERE a.department_id IS NULL OR a.department_id = ?
-      ORDER BY a.published_at DESC
-    `;
-    const announcements = await query(sql, [departmentId]);
+    const rows = announcements.map((a) => ({
+      id: a.id,
+      title: a.title,
+      description: a.description,
+      priority: a.priority,
+      published_at: a.published_at,
+      author_name: uMap[a.author_id] ? uMap[a.author_id].full_name : null,
+      author_role: uMap[a.author_id] ? uMap[a.author_id].role : null,
+      department_name: a.department_id && dMap[a.department_id] ? dMap[a.department_id].department_name : null
+    }));
 
     return res.status(200).json({
       success: true,
-      announcements
+      announcements: rows
     });
   } catch (error) {
     console.error('getAnnouncements error:', error);
@@ -466,11 +472,6 @@ const getAnnouncements = async (req, res) => {
   }
 };
 
-/**
- * @desc    Submit feedback (Stored in MongoDB)
- * @route   POST /api/students/feedback
- * @access  Private (Student)
- */
 const submitFeedback = async (req, res) => {
   try {
     const studentId = req.user.id;
@@ -511,11 +512,6 @@ const submitFeedback = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get student's own feedback list (from MongoDB)
- * @route   GET /api/students/feedback
- * @access  Private (Student)
- */
 const getMyFeedback = async (req, res) => {
   try {
     const studentId = req.user.id;

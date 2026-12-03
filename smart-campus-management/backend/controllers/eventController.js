@@ -1,34 +1,36 @@
-const { query } = require('../config/mysql');
+const { Event, EventRegistration, UserModel, Department } = require('../models/collections');
+const { nextId } = require('../models/Counter');
 const { ActivityLogService } = require('../models/ActivityLog');
+const { toPlain, byId } = require('../utils/serialize');
 
-/**
- * @desc    Get all events (public/authenticated)
- * @route   GET /api/events
- * @access  Private
- */
 const getAllEvents = async (req, res) => {
   try {
     const studentId = req.user ? req.user.id : null;
+    const events = await Event.find().sort({ event_date: 1 }).lean();
+    const users = await UserModel.find({ id: { $in: events.map((e) => e.organizer_id) } })
+      .select('id full_name')
+      .lean();
+    const depts = await Department.find({
+      id: { $in: events.map((e) => e.department_id).filter(Boolean) }
+    }).lean();
+    const regs = await EventRegistration.find({ status: 'Registered' }).lean();
+    const uMap = byId(users);
+    const dMap = byId(depts);
 
-    const sql = `
-      SELECT 
-        e.*,
-        u.full_name as organizer_name,
-        d.department_name,
-        (SELECT COUNT(*) FROM event_registrations WHERE event_id = e.id AND status = 'Registered') as registered_count,
-        ${studentId ? `(SELECT COUNT(*) FROM event_registrations WHERE event_id = e.id AND student_id = ${studentId} AND status = 'Registered')` : '0'} as is_registered
-      FROM events e
-      JOIN users u ON e.organizer_id = u.id
-      LEFT JOIN departments d ON e.department_id = d.id
-      ORDER BY e.event_date ASC
-    `;
-    const events = await query(sql);
-
-    const formatted = events.map(e => ({
-      ...e,
-      is_registered: Boolean(e.is_registered),
-      spots_left: Math.max(0, e.maximum_participants - e.registered_count)
-    }));
+    const formatted = events.map((e) => {
+      const registered_count = regs.filter((r) => r.event_id === e.id).length;
+      const is_registered = studentId
+        ? regs.some((r) => r.event_id === e.id && r.student_id === studentId)
+        : false;
+      return {
+        ...toPlain(e),
+        organizer_name: uMap[e.organizer_id] ? uMap[e.organizer_id].full_name : null,
+        department_name: e.department_id && dMap[e.department_id] ? dMap[e.department_id].department_name : null,
+        registered_count,
+        is_registered: Boolean(is_registered),
+        spots_left: Math.max(0, e.maximum_participants - registered_count)
+      };
+    });
 
     return res.status(200).json({
       success: true,
@@ -40,11 +42,6 @@ const getAllEvents = async (req, res) => {
   }
 };
 
-/**
- * @desc    Create new event (Admin or Faculty)
- * @route   POST /api/events
- * @access  Private (Admin, Faculty)
- */
 const createEvent = async (req, res) => {
   try {
     const {
@@ -64,24 +61,18 @@ const createEvent = async (req, res) => {
       });
     }
 
-    const organizer_id = req.user.id;
-    const maxCapacity = maximum_participants ? parseInt(maximum_participants, 10) : 100;
-    const deptId = department_id ? parseInt(department_id, 10) : null;
-
-    const sql = `
-      INSERT INTO events (title, description, event_date, event_time, venue, organizer_id, department_id, maximum_participants)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `;
-    const result = await query(sql, [
-      title.trim(),
-      description ? description.trim() : null,
+    const eventId = await nextId('events');
+    await Event.create({
+      id: eventId,
+      title: title.trim(),
+      description: description ? description.trim() : null,
       event_date,
       event_time,
-      venue.trim(),
-      organizer_id,
-      deptId,
-      maxCapacity
-    ]);
+      venue: venue.trim(),
+      organizer_id: req.user.id,
+      department_id: department_id ? parseInt(department_id, 10) : null,
+      maximum_participants: maximum_participants ? parseInt(maximum_participants, 10) : 100
+    });
 
     await ActivityLogService.log({
       userId: req.user.id,
@@ -94,7 +85,7 @@ const createEvent = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: 'Event created successfully.',
-      eventId: result.insertId
+      eventId
     });
   } catch (error) {
     console.error('createEvent error:', error);
@@ -102,11 +93,6 @@ const createEvent = async (req, res) => {
   }
 };
 
-/**
- * @desc    Update existing event
- * @route   PUT /api/events/:id
- * @access  Private (Admin, Event Organizer)
- */
 const updateEvent = async (req, res) => {
   try {
     const eventId = parseInt(req.params.id, 10);
@@ -120,7 +106,7 @@ const updateEvent = async (req, res) => {
       maximum_participants
     } = req.body;
 
-    const [existing] = await query('SELECT * FROM events WHERE id = ?', [eventId]);
+    const existing = await Event.findOne({ id: eventId }).lean();
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Event not found.' });
     }
@@ -132,21 +118,22 @@ const updateEvent = async (req, res) => {
       });
     }
 
-    const sql = `
-      UPDATE events
-      SET title = ?, description = ?, event_date = ?, event_time = ?, venue = ?, department_id = ?, maximum_participants = ?
-      WHERE id = ?
-    `;
-    await query(sql, [
-      title || existing.title,
-      description !== undefined ? description : existing.description,
-      event_date || existing.event_date,
-      event_time || existing.event_time,
-      venue || existing.venue,
-      department_id !== undefined ? (department_id || null) : existing.department_id,
-      maximum_participants ? parseInt(maximum_participants, 10) : existing.maximum_participants,
-      eventId
-    ]);
+    await Event.updateOne(
+      { id: eventId },
+      {
+        $set: {
+          title: title || existing.title,
+          description: description !== undefined ? description : existing.description,
+          event_date: event_date || existing.event_date,
+          event_time: event_time || existing.event_time,
+          venue: venue || existing.venue,
+          department_id: department_id !== undefined ? department_id || null : existing.department_id,
+          maximum_participants: maximum_participants
+            ? parseInt(maximum_participants, 10)
+            : existing.maximum_participants
+        }
+      }
+    );
 
     return res.status(200).json({
       success: true,
@@ -158,16 +145,10 @@ const updateEvent = async (req, res) => {
   }
 };
 
-/**
- * @desc    Delete event
- * @route   DELETE /api/events/:id
- * @access  Private (Admin, Event Organizer)
- */
 const deleteEvent = async (req, res) => {
   try {
     const eventId = parseInt(req.params.id, 10);
-
-    const [existing] = await query('SELECT * FROM events WHERE id = ?', [eventId]);
+    const existing = await Event.findOne({ id: eventId }).lean();
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Event not found.' });
     }
@@ -179,7 +160,8 @@ const deleteEvent = async (req, res) => {
       });
     }
 
-    await query('DELETE FROM events WHERE id = ?', [eventId]);
+    await Event.deleteOne({ id: eventId });
+    await EventRegistration.deleteMany({ event_id: eventId });
 
     await ActivityLogService.log({
       userId: req.user.id,
@@ -199,43 +181,45 @@ const deleteEvent = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get registered students for an event
- * @route   GET /api/events/:id/registrations
- * @access  Private (Admin, Faculty)
- */
 const getEventRegistrations = async (req, res) => {
   try {
     const eventId = parseInt(req.params.id, 10);
-
-    const [event] = await query('SELECT * FROM events WHERE id = ?', [eventId]);
+    const event = await Event.findOne({ id: eventId }).lean();
     if (!event) {
       return res.status(404).json({ success: false, message: 'Event not found.' });
     }
 
-    const sql = `
-      SELECT 
-        r.id as registration_id,
-        r.registration_date,
-        r.status,
-        u.id as student_id,
-        u.full_name,
-        u.email,
-        u.student_id as roll_number,
-        u.semester,
-        d.department_name
-      FROM event_registrations r
-      JOIN users u ON r.student_id = u.id
-      LEFT JOIN departments d ON u.department_id = d.id
-      WHERE r.event_id = ?
-      ORDER BY r.registration_date DESC
-    `;
-    const registrations = await query(sql, [eventId]);
+    const registrations = await EventRegistration.find({ event_id: eventId })
+      .sort({ registration_date: -1 })
+      .lean();
+    const students = await UserModel.find({ id: { $in: registrations.map((r) => r.student_id) } })
+      .select('-password_hash')
+      .lean();
+    const depts = await Department.find({
+      id: { $in: students.map((s) => s.department_id).filter(Boolean) }
+    }).lean();
+    const stMap = byId(students);
+    const dMap = byId(depts);
+
+    const rows = registrations.map((r) => {
+      const u = stMap[r.student_id];
+      return {
+        registration_id: r.id,
+        registration_date: r.registration_date,
+        status: r.status,
+        student_id: u ? u.id : r.student_id,
+        full_name: u ? u.full_name : null,
+        email: u ? u.email : null,
+        roll_number: u ? u.student_id : null,
+        semester: u ? u.semester : null,
+        department_name: u && u.department_id && dMap[u.department_id] ? dMap[u.department_id].department_name : null
+      };
+    });
 
     return res.status(200).json({
       success: true,
-      event,
-      registrations
+      event: toPlain(event),
+      registrations: rows
     });
   } catch (error) {
     console.error('getEventRegistrations error:', error);

@@ -114,7 +114,7 @@ const register = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const password_hash = await bcrypt.hash(password, salt);
 
-    // 5. Insert user record into MySQL
+    // 5. Insert user record into MongoDB
     const newUserId = await User.create({
       full_name: full_name.trim(),
       email: email.trim().toLowerCase(),

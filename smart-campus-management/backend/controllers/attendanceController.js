@@ -1,11 +1,8 @@
-const { query } = require('../config/mysql');
+const { Subject, Attendance, UserModel } = require('../models/collections');
+const { nextId } = require('../models/Counter');
 const { ActivityLogService } = require('../models/ActivityLog');
+const { byId } = require('../utils/serialize');
 
-/**
- * @desc    Get eligible students to take attendance for (by department, semester, subject)
- * @route   GET /api/attendance/students
- * @access  Private (Faculty, Admin)
- */
 const getStudentsForAttendance = async (req, res) => {
   try {
     const { department_id, semester, subject_id, date } = req.query;
@@ -17,7 +14,6 @@ const getStudentsForAttendance = async (req, res) => {
       });
     }
 
-    // Faculty check: ensure faculty belongs to department or is admin
     if (req.user.role === 'faculty' && req.user.department_id !== parseInt(department_id, 10)) {
       return res.status(403).json({
         success: false,
@@ -25,33 +21,30 @@ const getStudentsForAttendance = async (req, res) => {
       });
     }
 
-    // Get list of active students
-    const studentsSql = `
-      SELECT u.id, u.full_name, u.student_id, u.email, u.semester
-      FROM users u
-      WHERE u.role = 'student' 
-        AND u.department_id = ? 
-        AND u.semester = ?
-        AND u.status = 'active'
-      ORDER BY u.student_id ASC
-    `;
-    const students = await query(studentsSql, [department_id, semester]);
+    const students = await UserModel.find({
+      role: 'student',
+      department_id: Number(department_id),
+      semester: Number(semester),
+      status: 'active'
+    })
+      .select('id full_name student_id email semester -_id')
+      .sort({ student_id: 1 })
+      .lean();
 
-    // If date and subject_id provided, check if attendance was already recorded
     let recordedMap = {};
     if (subject_id && date) {
-      const existingRecords = await query(
-        'SELECT student_id, status FROM attendance WHERE subject_id = ? AND attendance_date = ?',
-        [subject_id, date]
-      );
-      existingRecords.forEach(r => {
+      const existingRecords = await Attendance.find({
+        subject_id: Number(subject_id),
+        attendance_date: date
+      }).lean();
+      existingRecords.forEach((r) => {
         recordedMap[r.student_id] = r.status;
       });
     }
 
-    const studentsWithStatus = students.map(s => ({
+    const studentsWithStatus = students.map((s) => ({
       ...s,
-      status: recordedMap[s.id] || 'Present' // Default to Present for quick convenience
+      status: recordedMap[s.id] || 'Present'
     }));
 
     return res.status(200).json({
@@ -65,11 +58,6 @@ const getStudentsForAttendance = async (req, res) => {
   }
 };
 
-/**
- * @desc    Submit or update bulk attendance
- * @route   POST /api/attendance/submit
- * @access  Private (Faculty, Admin)
- */
 const submitAttendance = async (req, res) => {
   try {
     const { subject_id, attendance_date, attendance_records } = req.body;
@@ -82,13 +70,11 @@ const submitAttendance = async (req, res) => {
       });
     }
 
-    // Validate subject exists
-    const [subject] = await query('SELECT * FROM subjects WHERE id = ?', [subject_id]);
+    const subject = await Subject.findOne({ id: Number(subject_id) }).lean();
     if (!subject) {
       return res.status(404).json({ success: false, message: 'Subject not found.' });
     }
 
-    // Check faculty authorization for this subject
     if (req.user.role === 'faculty' && subject.faculty_id !== facultyId) {
       return res.status(403).json({
         success: false,
@@ -96,17 +82,28 @@ const submitAttendance = async (req, res) => {
       });
     }
 
-    // Upsert each attendance record to prevent duplicate keys while allowing edits
     for (const record of attendance_records) {
       const studentId = record.student_id;
       const status = ['Present', 'Absent', 'Late'].includes(record.status) ? record.status : 'Present';
-
-      const upsertSql = `
-        INSERT INTO attendance (student_id, subject_id, faculty_id, attendance_date, status)
-        VALUES (?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE status = VALUES(status), faculty_id = VALUES(faculty_id)
-      `;
-      await query(upsertSql, [studentId, subject_id, facultyId, attendance_date, status]);
+      const existing = await Attendance.findOne({
+        student_id: studentId,
+        subject_id: Number(subject_id),
+        attendance_date
+      });
+      if (existing) {
+        existing.status = status;
+        existing.faculty_id = facultyId;
+        await existing.save();
+      } else {
+        await Attendance.create({
+          id: await nextId('attendance'),
+          student_id: studentId,
+          subject_id: Number(subject_id),
+          faculty_id: facultyId,
+          attendance_date,
+          status
+        });
+      }
     }
 
     await ActivityLogService.log({
@@ -127,54 +124,48 @@ const submitAttendance = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get attendance history and dates marked
- * @route   GET /api/attendance/history
- * @access  Private (Faculty, Admin)
- */
 const getAttendanceHistory = async (req, res) => {
   try {
     const { subject_id, start_date, end_date } = req.query;
+    const match = {};
 
-    let sql = `
-      SELECT 
-        a.attendance_date,
-        s.id as subject_id,
-        s.subject_name,
-        s.subject_code,
-        COUNT(a.id) as total_marked,
-        SUM(CASE WHEN a.status = 'Present' THEN 1 ELSE 0 END) as present_count,
-        SUM(CASE WHEN a.status = 'Absent' THEN 1 ELSE 0 END) as absent_count,
-        SUM(CASE WHEN a.status = 'Late' THEN 1 ELSE 0 END) as late_count,
-        f.full_name as faculty_name
-      FROM attendance a
-      JOIN subjects s ON a.subject_id = s.id
-      JOIN users f ON a.faculty_id = f.id
-      WHERE 1=1
-    `;
-    const params = [];
+    if (subject_id) match.subject_id = Number(subject_id);
+    if (start_date) match.attendance_date = { ...(match.attendance_date || {}), $gte: start_date };
+    if (end_date) match.attendance_date = { ...(match.attendance_date || {}), $lte: end_date };
+    if (req.user.role === 'faculty') match.faculty_id = req.user.id;
 
-    if (subject_id) {
-      sql += ` AND a.subject_id = ?`;
-      params.push(subject_id);
-    }
-    if (start_date) {
-      sql += ` AND a.attendance_date >= ?`;
-      params.push(start_date);
-    }
-    if (end_date) {
-      sql += ` AND a.attendance_date <= ?`;
-      params.push(end_date);
-    }
-    if (req.user.role === 'faculty') {
-      sql += ` AND a.faculty_id = ?`;
-      params.push(req.user.id);
+    const rows = await Attendance.find(match).sort({ attendance_date: -1 }).lean();
+    const subjects = await Subject.find({ id: { $in: [...new Set(rows.map((r) => r.subject_id))] } }).lean();
+    const faculty = await UserModel.find({ id: { $in: [...new Set(rows.map((r) => r.faculty_id))] } })
+      .select('id full_name')
+      .lean();
+    const sMap = byId(subjects);
+    const fMap = byId(faculty);
+
+    const grouped = {};
+    for (const a of rows) {
+      const key = `${a.attendance_date}|${a.subject_id}|${a.faculty_id}`;
+      if (!grouped[key]) {
+        const subj = sMap[a.subject_id];
+        grouped[key] = {
+          attendance_date: a.attendance_date,
+          subject_id: a.subject_id,
+          subject_name: subj ? subj.subject_name : null,
+          subject_code: subj ? subj.subject_code : null,
+          total_marked: 0,
+          present_count: 0,
+          absent_count: 0,
+          late_count: 0,
+          faculty_name: fMap[a.faculty_id] ? fMap[a.faculty_id].full_name : null
+        };
+      }
+      grouped[key].total_marked += 1;
+      if (a.status === 'Present') grouped[key].present_count += 1;
+      if (a.status === 'Absent') grouped[key].absent_count += 1;
+      if (a.status === 'Late') grouped[key].late_count += 1;
     }
 
-    sql += ` GROUP BY a.attendance_date, s.id, s.subject_name, s.subject_code, f.full_name
-             ORDER BY a.attendance_date DESC LIMIT 50`;
-
-    const history = await query(sql, params);
+    const history = Object.values(grouped).slice(0, 50);
 
     return res.status(200).json({
       success: true,

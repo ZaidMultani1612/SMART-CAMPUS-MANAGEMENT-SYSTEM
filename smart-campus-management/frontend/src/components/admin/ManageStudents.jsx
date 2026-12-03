@@ -139,7 +139,7 @@ const ManageStudents = () => {
           semester: parseInt(semester, 10),
           password: password || 'password123'
         });
-        if (res.success) setSuccess('Student account registered in MySQL.');
+        if (res.success) setSuccess('Student account registered successfully.');
       }
 
       setModalOpen(false);

@@ -1,17 +1,23 @@
 const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
-const { query } = require('../config/mysql');
+const {
+  Subject,
+  Assignment,
+  AssignmentSubmission,
+  Department,
+  UserModel
+} = require('../models/collections');
+const { nextId } = require('../models/Counter');
 const { NotificationService } = require('../models/Notification');
 const { ActivityLogService } = require('../models/ActivityLog');
+const { toPlain, byId } = require('../utils/serialize');
 
-// Ensure upload directory exists
 const uploadDir = path.join(__dirname, '../uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-// Multer Storage Configuration
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
     cb(null, uploadDir);
@@ -24,7 +30,6 @@ const storage = multer.diskStorage({
   }
 });
 
-// File filter (PDF, DOCX, ZIP, TXT, PNG, JPG)
 const fileFilter = (req, file, cb) => {
   const allowed = ['.pdf', '.docx', '.doc', '.zip', '.rar', '.txt', '.png', '.jpg', '.jpeg'];
   const ext = path.extname(file.originalname).toLowerCase();
@@ -37,15 +42,10 @@ const fileFilter = (req, file, cb) => {
 
 const upload = multer({
   storage,
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter
 });
 
-/**
- * @desc    Create new assignment (Faculty only)
- * @route   POST /api/assignments
- * @access  Private (Faculty, Admin)
- */
 const createAssignment = async (req, res) => {
   try {
     const { title, description, subject_id, due_date } = req.body;
@@ -58,8 +58,7 @@ const createAssignment = async (req, res) => {
       });
     }
 
-    // Verify subject and get department
-    const [subject] = await query('SELECT * FROM subjects WHERE id = ?', [subject_id]);
+    const subject = await Subject.findOne({ id: Number(subject_id) }).lean();
     if (!subject) {
       return res.status(404).json({ success: false, message: 'Subject not found.' });
     }
@@ -71,18 +70,17 @@ const createAssignment = async (req, res) => {
       });
     }
 
-    const sql = `
-      INSERT INTO assignments (title, description, subject_id, faculty_id, department_id, due_date, status)
-      VALUES (?, ?, ?, ?, ?, ?, 'Active')
-    `;
-    const result = await query(sql, [
-      title.trim(),
-      description ? description.trim() : null,
-      subject_id,
-      facultyId,
-      subject.department_id,
-      due_date
-    ]);
+    const assignmentId = await nextId('assignments');
+    await Assignment.create({
+      id: assignmentId,
+      title: title.trim(),
+      description: description ? description.trim() : null,
+      subject_id: Number(subject_id),
+      faculty_id: facultyId,
+      department_id: subject.department_id,
+      due_date,
+      status: 'Active'
+    });
 
     await ActivityLogService.log({
       userId: facultyId,
@@ -95,7 +93,7 @@ const createAssignment = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: 'Assignment published successfully.',
-      assignmentId: result.insertId
+      assignmentId
     });
   } catch (error) {
     console.error('createAssignment error:', error);
@@ -103,35 +101,35 @@ const createAssignment = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get assignments created by faculty
- * @route   GET /api/assignments/faculty
- * @access  Private (Faculty)
- */
 const getFacultyAssignments = async (req, res) => {
   try {
     const facultyId = req.user.id;
+    const assignments = await Assignment.find({ faculty_id: facultyId }).sort({ created_at: -1 }).lean();
+    const subjects = await Subject.find({ id: { $in: assignments.map((a) => a.subject_id) } }).lean();
+    const depts = await Department.find({ id: { $in: assignments.map((a) => a.department_id) } }).lean();
+    const submissions = await AssignmentSubmission.find({
+      assignment_id: { $in: assignments.map((a) => a.id) }
+    }).lean();
+    const sMap = byId(subjects);
+    const dMap = byId(depts);
 
-    const sql = `
-      SELECT 
-        a.*,
-        s.subject_name, s.subject_code,
-        d.department_name,
-        COUNT(sub.id) as submission_count,
-        SUM(CASE WHEN sub.status = 'Reviewed' THEN 1 ELSE 0 END) as reviewed_count
-      FROM assignments a
-      JOIN subjects s ON a.subject_id = s.id
-      JOIN departments d ON a.department_id = d.id
-      LEFT JOIN assignment_submissions sub ON a.id = sub.assignment_id
-      WHERE a.faculty_id = ?
-      GROUP BY a.id, s.subject_name, s.subject_code, d.department_name
-      ORDER BY a.created_at DESC
-    `;
-    const assignments = await query(sql, [facultyId]);
+    const rows = assignments.map((a) => {
+      const subs = submissions.filter((s) => s.assignment_id === a.id);
+      const subj = sMap[a.subject_id];
+      const dept = dMap[a.department_id];
+      return {
+        ...toPlain(a),
+        subject_name: subj ? subj.subject_name : null,
+        subject_code: subj ? subj.subject_code : null,
+        department_name: dept ? dept.department_name : null,
+        submission_count: subs.length,
+        reviewed_count: subs.filter((s) => s.status === 'Reviewed').length
+      };
+    });
 
     return res.status(200).json({
       success: true,
-      assignments
+      assignments: rows
     });
   } catch (error) {
     console.error('getFacultyAssignments error:', error);
@@ -139,45 +137,44 @@ const getFacultyAssignments = async (req, res) => {
   }
 };
 
-/**
- * @desc    Get submissions for a specific assignment (Faculty)
- * @route   GET /api/assignments/:id/submissions
- * @access  Private (Faculty, Admin)
- */
 const getAssignmentSubmissions = async (req, res) => {
   try {
     const assignmentId = parseInt(req.params.id, 10);
-
-    const [assignment] = await query('SELECT * FROM assignments WHERE id = ?', [assignmentId]);
+    const assignment = await Assignment.findOne({ id: assignmentId }).lean();
     if (!assignment) {
       return res.status(404).json({ success: false, message: 'Assignment not found.' });
     }
 
-    const sql = `
-      SELECT 
-        sub.id as submission_id,
-        sub.assignment_id,
-        sub.student_id,
-        sub.file_path,
-        sub.file_name,
-        sub.submission_date,
-        sub.status,
-        sub.marks,
-        sub.faculty_feedback,
-        u.full_name as student_name,
-        u.student_id as student_roll_number,
-        u.email as student_email
-      FROM assignment_submissions sub
-      JOIN users u ON sub.student_id = u.id
-      WHERE sub.assignment_id = ?
-      ORDER BY sub.submission_date DESC
-    `;
-    const submissions = await query(sql, [assignmentId]);
+    const submissions = await AssignmentSubmission.find({ assignment_id: assignmentId })
+      .sort({ submission_date: -1 })
+      .lean();
+    const students = await UserModel.find({ id: { $in: submissions.map((s) => s.student_id) } })
+      .select('id full_name student_id email')
+      .lean();
+    const stMap = byId(students);
+
+    const rows = submissions.map((sub) => {
+      const u = stMap[sub.student_id];
+      return {
+        submission_id: sub.id,
+        assignment_id: sub.assignment_id,
+        student_id: sub.student_id,
+        file_path: sub.file_path,
+        file_name: sub.file_name,
+        submission_date: sub.submission_date,
+        status: sub.status,
+        marks: sub.marks,
+        faculty_feedback: sub.faculty_feedback,
+        student_name: u ? u.full_name : null,
+        student_roll_number: u ? u.student_id : null,
+        student_email: u ? u.email : null
+      };
+    });
 
     return res.status(200).json({
       success: true,
-      assignment,
-      submissions
+      assignment: toPlain(assignment),
+      submissions: rows
     });
   } catch (error) {
     console.error('getAssignmentSubmissions error:', error);
@@ -185,17 +182,12 @@ const getAssignmentSubmissions = async (req, res) => {
   }
 };
 
-/**
- * @desc    Submit assignment (Student)
- * @route   POST /api/assignments/:id/submit
- * @access  Private (Student)
- */
 const submitAssignment = async (req, res) => {
   try {
     const studentId = req.user.id;
     const assignmentId = parseInt(req.params.id, 10);
 
-    const [assignment] = await query('SELECT * FROM assignments WHERE id = ?', [assignmentId]);
+    const assignment = await Assignment.findOne({ id: assignmentId }).lean();
     if (!assignment) {
       return res.status(404).json({ success: false, message: 'Assignment not found.' });
     }
@@ -218,16 +210,24 @@ const submitAssignment = async (req, res) => {
       });
     }
 
-    const sql = `
-      INSERT INTO assignment_submissions (assignment_id, student_id, file_path, file_name, submission_date, status)
-      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 'Submitted')
-      ON DUPLICATE KEY UPDATE 
-        file_path = VALUES(file_path),
-        file_name = VALUES(file_name),
-        submission_date = CURRENT_TIMESTAMP,
-        status = 'Submitted'
-    `;
-    await query(sql, [assignmentId, studentId, filePath, fileName]);
+    const existing = await AssignmentSubmission.findOne({ assignment_id: assignmentId, student_id: studentId });
+    if (existing) {
+      existing.file_path = filePath;
+      existing.file_name = fileName;
+      existing.submission_date = new Date();
+      existing.status = 'Submitted';
+      await existing.save();
+    } else {
+      await AssignmentSubmission.create({
+        id: await nextId('assignment_submissions'),
+        assignment_id: assignmentId,
+        student_id: studentId,
+        file_path: filePath,
+        file_name: fileName,
+        submission_date: new Date(),
+        status: 'Submitted'
+      });
+    }
 
     await ActivityLogService.log({
       userId: studentId,
@@ -247,47 +247,39 @@ const submitAssignment = async (req, res) => {
   }
 };
 
-/**
- * @desc    Review submission (Faculty grades & adds feedback)
- * @route   PUT /api/assignments/submissions/:submissionId/review
- * @access  Private (Faculty, Admin)
- */
 const reviewSubmission = async (req, res) => {
   try {
     const submissionId = parseInt(req.params.submissionId, 10);
     const { marks, faculty_feedback } = req.body;
 
-    const [submission] = await query(
-      `SELECT sub.*, a.title as assignment_title, a.faculty_id
-       FROM assignment_submissions sub
-       JOIN assignments a ON sub.assignment_id = a.id
-       WHERE sub.id = ?`,
-      [submissionId]
-    );
-
+    const submission = await AssignmentSubmission.findOne({ id: submissionId }).lean();
     if (!submission) {
       return res.status(404).json({ success: false, message: 'Submission record not found.' });
     }
 
-    if (req.user.role === 'faculty' && submission.faculty_id !== req.user.id) {
+    const assignment = await Assignment.findOne({ id: submission.assignment_id }).lean();
+    if (req.user.role === 'faculty' && assignment.faculty_id !== req.user.id) {
       return res.status(403).json({
         success: false,
         message: 'You can only review submissions for your own assignments.'
       });
     }
 
-    const sql = `
-      UPDATE assignment_submissions
-      SET marks = ?, faculty_feedback = ?, status = 'Reviewed'
-      WHERE id = ?
-    `;
-    await query(sql, [marks !== undefined ? Number(marks) : null, faculty_feedback || null, submissionId]);
+    await AssignmentSubmission.updateOne(
+      { id: submissionId },
+      {
+        $set: {
+          marks: marks !== undefined ? Number(marks) : null,
+          faculty_feedback: faculty_feedback || null,
+          status: 'Reviewed'
+        }
+      }
+    );
 
-    // Send notification to student
     await NotificationService.create({
       userId: submission.student_id,
       title: 'Assignment Graded',
-      message: `Your submission for "${submission.assignment_title}" has been reviewed. Marks: ${marks ?? 'N/A'}.`,
+      message: `Your submission for "${assignment.title}" has been reviewed. Marks: ${marks ?? 'N/A'}.`,
       type: 'assignment'
     });
 
