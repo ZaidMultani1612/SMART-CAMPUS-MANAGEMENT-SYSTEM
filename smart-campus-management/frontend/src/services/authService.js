@@ -4,10 +4,12 @@ export const authService = {
   // Login user
   login: async (email, password) => {
     const data = await api.post('/auth/login', { email, password });
-    if (data.token && data.user) {
-      localStorage.setItem('smart_campus_token', data.token);
-      localStorage.setItem('smart_campus_user', JSON.stringify(data.user));
+    if (!data?.token || !data?.user) {
+      throw new Error(data?.message || 'The server returned an invalid login response.');
     }
+
+    localStorage.setItem('smart_campus_token', data.token);
+    localStorage.setItem('smart_campus_user', JSON.stringify(data.user));
     return data;
   },
 
