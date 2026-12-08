@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
 
 const notificationSchema = new mongoose.Schema({
-  userId: { type: Number, required: true, index: true },
+  userId: { type: mongoose.Schema.Types.Mixed, required: true, index: true },
   title: { type: String, required: true },
   message: { type: String, required: true },
   type: {
@@ -21,11 +21,11 @@ class NotificationService {
   }
 
   static async findByUserId(userId) {
-    return await NotificationModel.find({ userId: Number(userId) }).sort({ createdAt: -1 });
+    return await NotificationModel.find({ userId: String(userId) }).sort({ createdAt: -1 });
   }
 
   static async markAsRead(id, userId) {
-    return await NotificationModel.updateOne({ _id: id, userId: Number(userId) }, { read: true });
+    return await NotificationModel.updateOne({ _id: id, userId: String(userId) }, { read: true });
   }
 }
 

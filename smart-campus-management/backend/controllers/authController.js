@@ -121,7 +121,7 @@ const register = async (req, res) => {
       phone: phone ? phone.trim() : null,
       password_hash,
       role,
-      department_id: department_id ? parseInt(department_id, 10) : null,
+      department_id: department_id || null,
       student_id: cleanStudentId,
       faculty_id: cleanFacultyId,
       semester: parsedSemester,

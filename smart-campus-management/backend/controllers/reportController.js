@@ -1,122 +1,138 @@
-const {
-  UserModel,
-  Department,
-  Event,
-  EventRegistration,
-  Assignment,
-  AssignmentSubmission,
-  Attendance
-} = require('../models/collections');
-const { byId, monthLabel } = require('../utils/serialize');
+const mongoose = require('mongoose');
+const User = require('../models/User');
+const Department = require('../models/Department');
+const Attendance = require('../models/Attendance');
+const Assignment = require('../models/Assignment');
+const AssignmentSubmission = require('../models/AssignmentSubmission');
+const Event = require('../models/Event');
+const EventRegistration = require('../models/EventRegistration');
 
+/**
+ * @desc    Get aggregated analytics & reports for Administrator
+ * @route   GET /api/admin/reports
+ * @access  Private (Admin)
+ */
 const getReports = async (req, res) => {
   try {
     const { department_id, semester, start_date, end_date } = req.query;
 
-    const totalStudents = await UserModel.countDocuments({ role: 'student', status: 'active' });
-    const totalFaculty = await UserModel.countDocuments({ role: 'faculty', status: 'active' });
-    const totalDepartments = await Department.countDocuments();
-    const totalEvents = await Event.countDocuments();
-    const totalAssignments = await Assignment.countDocuments();
+    const [
+      totalStudents,
+      totalFaculty,
+      totalDepartments,
+      totalEvents,
+      totalAssignments,
+      departments,
+      allUsers,
+      allSubmissions,
+      allEvents,
+      allRegistrations
+    ] = await Promise.all([
+      User.Model.countDocuments({ role: 'student', status: 'active' }),
+      User.Model.countDocuments({ role: 'faculty', status: 'active' }),
+      Department.countDocuments(),
+      Event.countDocuments(),
+      Assignment.countDocuments(),
+      Department.find().lean(),
+      User.Model.find({ status: 'active' }).lean(),
+      AssignmentSubmission.find().lean(),
+      Event.find().lean(),
+      EventRegistration.find({ status: 'Registered' }).lean()
+    ]);
 
-    const departments = await Department.find().lean();
-    const users = await UserModel.find({ status: 'active' }).lean();
+    // 2. Department-wise Student & Faculty distribution
     const deptDistribution = departments
-      .map((d) => ({
-        id: d.id,
-        department_name: d.department_name,
-        department_code: d.department_code,
-        student_count: users.filter((u) => u.department_id === d.id && u.role === 'student').length,
-        faculty_count: users.filter((u) => u.department_id === d.id && u.role === 'faculty').length
-      }))
+      .map(d => {
+        const deptUsers = allUsers.filter(u => String(u.department_id) === String(d._id));
+        return {
+          id: d._id.toString(),
+          department_name: d.department_name,
+          department_code: d.department_code,
+          student_count: deptUsers.filter(u => u.role === 'student').length,
+          faculty_count: deptUsers.filter(u => u.role === 'faculty').length
+        };
+      })
       .sort((a, b) => b.student_count - a.student_count);
 
-    let attUsers = users;
-    if (department_id) attUsers = attUsers.filter((u) => u.department_id === Number(department_id));
-    if (semester) attUsers = attUsers.filter((u) => u.semester === Number(semester));
-    const attUserIds = attUsers.map((u) => u.id);
-    const attFilter = { student_id: { $in: attUserIds } };
+    // 3. Attendance Overview & Rates by Department
+    const attFilter = {};
     if (start_date || end_date) {
       attFilter.attendance_date = {};
       if (start_date) attFilter.attendance_date.$gte = start_date;
       if (end_date) attFilter.attendance_date.$lte = end_date;
     }
-    const attRows = attUserIds.length ? await Attendance.find(attFilter).lean() : [];
-    const userMap = byId(users);
-    const grouped = {};
-    for (const a of attRows) {
-      const stu = userMap[a.student_id];
-      if (!stu || !stu.department_id) continue;
-      const dept = departments.find((d) => d.id === stu.department_id);
-      if (!dept) continue;
-      if (!grouped[dept.id]) {
-        grouped[dept.id] = {
-          department_code: dept.department_code,
-          department_name: dept.department_name,
-          total_marked: 0,
-          present_count: 0,
-          absent_count: 0,
-          late_count: 0
+    const attRecords = await Attendance.find(attFilter)
+      .populate('student_id', 'department_id semester')
+      .lean();
+
+    const targetDepts = department_id && mongoose.Types.ObjectId.isValid(department_id)
+      ? departments.filter(d => String(d._id) === String(department_id))
+      : departments;
+
+    const attendanceSummary = targetDepts
+      .map(d => {
+        const logs = attRecords.filter(a => {
+          if (!a.student_id) return false;
+          if (String(a.student_id.department_id) !== String(d._id)) return false;
+          if (semester && Number(a.student_id.semester) !== Number(semester)) return false;
+          return true;
+        });
+        if (logs.length === 0) return null;
+        const present_count = logs.filter(l => l.status === 'Present').length;
+        const absent_count = logs.filter(l => l.status === 'Absent').length;
+        const late_count = logs.filter(l => l.status === 'Late').length;
+        return {
+          department_code: d.department_code,
+          department_name: d.department_name,
+          total_marked: logs.length,
+          present_count,
+          absent_count,
+          late_count,
+          percentage: Math.round((present_count / logs.length) * 100)
         };
+      })
+      .filter(Boolean);
+
+    // 4. Assignment Completion Summary
+    const reviewed = allSubmissions.filter(s => s.status === 'Reviewed').length;
+    const submitted = allSubmissions.filter(s => s.status === 'Submitted').length;
+    const pending = Math.max(0, totalAssignments - (reviewed + submitted));
+
+    // 5. Monthly Event & Registration Trend
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const monthMap = new Map();
+    for (const ev of allEvents) {
+      const dt = new Date(ev.event_date);
+      if (isNaN(dt.getTime())) continue;
+      const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+      const label = `${monthNames[dt.getMonth()]} ${dt.getFullYear()}`;
+      if (!monthMap.has(key)) {
+        monthMap.set(key, { month: label, events_count: 0, registrations_count: 0 });
       }
-      grouped[dept.id].total_marked += 1;
-      if (a.status === 'Present') grouped[dept.id].present_count += 1;
-      if (a.status === 'Absent') grouped[dept.id].absent_count += 1;
-      if (a.status === 'Late') grouped[dept.id].late_count += 1;
+      const entry = monthMap.get(key);
+      entry.events_count += 1;
+      entry.registrations_count += allRegistrations.filter(r => String(r.event_id) === String(ev._id)).length;
     }
-    const attendanceSummary = Object.values(grouped).map((item) => {
-      const tot = Number(item.total_marked);
-      const pres = Number(item.present_count);
-      return {
-        ...item,
-        percentage: tot > 0 ? Math.round((pres / tot) * 100) : 100
-      };
-    });
+    const monthlyEvents = Array.from(monthMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([, v]) => v);
 
-    const assignments = await Assignment.find().lean();
-    const submissions = await AssignmentSubmission.find().lean();
-    const assignOverview = {
-      reviewed: submissions.filter((s) => s.status === 'Reviewed').length,
-      submitted: submissions.filter((s) => s.status === 'Submitted').length,
-      pending:
-        assignments.filter((a) => !submissions.some((s) => s.assignment_id === a.id)).length +
-        submissions.filter((s) => s.status === 'Pending').length
-    };
-
-    const events = await Event.find().lean();
-    const regs = await EventRegistration.find({ status: 'Registered' }).lean();
-    const monthMap = {};
-    for (const e of events) {
-      const label = monthLabel(e.event_date);
-      if (!monthMap[label]) {
-        monthMap[label] = {
-          month: label,
-          events_count: 0,
-          registrations_count: 0,
-          sortKey: e.event_date
-        };
-      }
-      monthMap[label].events_count += 1;
-      monthMap[label].registrations_count += regs.filter((r) => r.event_id === e.id).length;
-    }
-    const monthlyEvents = Object.values(monthMap).sort((a, b) => String(a.sortKey).localeCompare(String(b.sortKey)))
-      .map(({ sortKey, ...rest }) => rest);
-
-    const recentUsers = await UserModel.find()
-      .select('-password_hash')
+    // 6. Recent Registrations
+    const recentRegDocs = await User.Model.find()
+      .populate('department_id', 'department_name')
       .sort({ created_at: -1 })
       .limit(6)
       .lean();
-    const dMap = byId(departments);
-    const recentRegistrations = recentUsers.map((u) => ({
-      id: u.id,
+
+    const recentRegistrations = recentRegDocs.map(u => ({
+      id: u._id.toString(),
       full_name: u.full_name,
       email: u.email,
       role: u.role,
       student_id: u.student_id,
       faculty_id: u.faculty_id,
       created_at: u.created_at,
-      department_name: u.department_id && dMap[u.department_id] ? dMap[u.department_id].department_name : null
+      department_name: u.department_id ? u.department_id.department_name : null
     }));
 
     return res.status(200).json({
@@ -130,7 +146,11 @@ const getReports = async (req, res) => {
       },
       deptDistribution,
       attendanceSummary,
-      assignOverview,
+      assignOverview: {
+        reviewed,
+        submitted,
+        pending
+      },
       monthlyEvents,
       recentRegistrations
     });

@@ -1,91 +1,104 @@
 const bcrypt = require('bcryptjs');
+const mongoose = require('mongoose');
 const User = require('../models/User');
-const {
-  UserModel,
-  Department,
-  Event,
-  EventRegistration,
-  Attendance,
-  Announcement,
-  Subject
-} = require('../models/collections');
+const Department = require('../models/Department');
+const Subject = require('../models/Subject');
+const Attendance = require('../models/Attendance');
+const Event = require('../models/Event');
+const EventRegistration = require('../models/EventRegistration');
+const Announcement = require('../models/Announcement');
 const { ActivityLogService } = require('../models/ActivityLog');
-const { toPlain, todayStr, byId } = require('../utils/serialize');
 
+/**
+ * @desc    Get Administrator Dashboard Statistics & Overviews
+ * @route   GET /api/admin/dashboard
+ * @access  Private (Admin)
+ */
 const getDashboard = async (req, res) => {
   try {
-    const totalStudents = await UserModel.countDocuments({ role: 'student', status: 'active' });
-    const totalFaculty = await UserModel.countDocuments({ role: 'faculty', status: 'active' });
-    const totalDepartments = await Department.countDocuments();
-    const totalEvents = await Event.countDocuments();
+    const [totalStudents, totalFaculty, totalDepartments, totalEvents, departments, attRecords] =
+      await Promise.all([
+        User.Model.countDocuments({ role: 'student', status: 'active' }),
+        User.Model.countDocuments({ role: 'faculty', status: 'active' }),
+        Department.countDocuments(),
+        Event.countDocuments(),
+        Department.find().lean(),
+        Attendance.find().lean()
+      ]);
 
-    const departments = await Department.find().lean();
-    const students = await UserModel.find({ role: 'student', status: 'active' }).lean();
-    const deptDistribution = departments
-      .map((d) => ({
-        department_code: d.department_code,
-        department_name: d.department_name,
-        student_count: students.filter((u) => u.department_id === d.id).length
-      }))
-      .sort((a, b) => b.student_count - a.student_count);
+    const deptDistribution = await Promise.all(
+      departments.map(async d => {
+        const student_count = await User.Model.countDocuments({
+          department_id: d._id,
+          role: 'student',
+          status: 'active'
+        });
+        return {
+          department_code: d.department_code,
+          department_name: d.department_name,
+          student_count
+        };
+      })
+    );
+    deptDistribution.sort((a, b) => b.student_count - a.student_count);
 
-    const attRows = await Attendance.find().lean();
-    const totAtt = attRows.length;
-    const presAtt = attRows.filter((a) => a.status === 'Present').length;
-    const absAtt = attRows.filter((a) => a.status === 'Absent').length;
-    const lateAtt = attRows.filter((a) => a.status === 'Late').length;
+    const totAtt = attRecords.length;
+    const presAtt = attRecords.filter(a => a.status === 'Present').length;
+    const absAtt = attRecords.filter(a => a.status === 'Absent').length;
+    const lateAtt = attRecords.filter(a => a.status === 'Late').length;
     const overallAttPct = totAtt > 0 ? Math.round((presAtt / totAtt) * 100) : 100;
 
-    const recentUsers = await UserModel.find()
-      .select('-password_hash')
+    const recentRegDocs = await User.Model.find()
+      .populate('department_id', 'department_name')
       .sort({ created_at: -1 })
       .limit(5)
       .lean();
-    const depts = await Department.find().lean();
-    const dMap = byId(depts);
-    const recentRegistrations = recentUsers.map((u) => ({
-      id: u.id,
+
+    const recentRegistrations = recentRegDocs.map(u => ({
+      id: u._id.toString(),
       full_name: u.full_name,
       email: u.email,
       role: u.role,
       student_id: u.student_id,
       faculty_id: u.faculty_id,
       created_at: u.created_at,
-      department_name: u.department_id && dMap[u.department_id] ? dMap[u.department_id].department_name : null
+      department_name: u.department_id ? u.department_id.department_name : null
     }));
 
-    const today = todayStr();
-    const upcomingEventDocs = await Event.find({ event_date: { $gte: today } })
+    const todayStr = new Date().toISOString().split('T')[0];
+    const upcomingEventDocs = await Event.find({ event_date: { $gte: todayStr } })
+      .populate('organizer_id', 'full_name')
       .sort({ event_date: 1 })
       .limit(4)
       .lean();
-    const organizers = await UserModel.find({
-      id: { $in: upcomingEventDocs.map((e) => e.organizer_id) }
-    })
-      .select('id full_name')
-      .lean();
-    const oMap = byId(organizers);
-    const regs = await EventRegistration.find({
-      event_id: { $in: upcomingEventDocs.map((e) => e.id) },
-      status: 'Registered'
-    }).lean();
-    const upcomingEvents = upcomingEventDocs.map((e) => ({
-      ...toPlain(e),
-      organizer_name: oMap[e.organizer_id] ? oMap[e.organizer_id].full_name : null,
-      registered_count: regs.filter((r) => r.event_id === e.id).length
-    }));
 
-    const announcementDocs = await Announcement.find().sort({ published_at: -1 }).limit(5).lean();
-    const authors = await UserModel.find({
-      id: { $in: announcementDocs.map((a) => a.author_id) }
-    })
-      .select('id full_name')
+    const upcomingEvents = await Promise.all(
+      upcomingEventDocs.map(async e => {
+        const registered_count = await EventRegistration.countDocuments({
+          event_id: e._id,
+          status: 'Registered'
+        });
+        return {
+          ...e,
+          id: e._id.toString(),
+          organizer_name: e.organizer_id ? e.organizer_id.full_name : 'Organizer',
+          registered_count
+        };
+      })
+    );
+
+    const recentAnnDocs = await Announcement.find()
+      .populate('author_id', 'full_name')
+      .populate('department_id', 'department_name')
+      .sort({ published_at: -1 })
+      .limit(5)
       .lean();
-    const aMap = byId(authors);
-    const recentAnnouncements = announcementDocs.map((a) => ({
-      ...toPlain(a),
-      author_name: aMap[a.author_id] ? aMap[a.author_id].full_name : null,
-      department_name: a.department_id && dMap[a.department_id] ? dMap[a.department_id].department_name : null
+
+    const recentAnnouncements = recentAnnDocs.map(a => ({
+      ...a,
+      id: a._id.toString(),
+      author_name: a.author_id ? a.author_id.full_name : 'Admin',
+      department_name: a.department_id ? a.department_id.department_name : null
     }));
 
     return res.status(200).json({
@@ -115,22 +128,37 @@ const getDashboard = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Get all students with filters
+ * @route   GET /api/admin/students
+ * @access  Private (Admin)
+ */
 const getStudents = async (req, res) => {
   try {
     const { department_id, semester, search } = req.query;
+
     const students = await User.findAll({
       role: 'student',
       department_id,
       semester,
       search
     });
-    return res.status(200).json({ success: true, students });
+
+    return res.status(200).json({
+      success: true,
+      students
+    });
   } catch (error) {
     console.error('getStudents error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };
 
+/**
+ * @desc    Add new student (Admin)
+ * @route   POST /api/admin/students
+ * @access  Private (Admin)
+ */
 const addStudent = async (req, res) => {
   try {
     const { full_name, email, phone, student_id, department_id, semester, password } = req.body;
@@ -162,7 +190,7 @@ const addStudent = async (req, res) => {
       phone: phone ? phone.trim() : null,
       password_hash,
       role: 'student',
-      department_id: parseInt(department_id, 10),
+      department_id,
       student_id: student_id.trim(),
       semester: parseInt(semester, 10),
       status: 'active'
@@ -187,9 +215,14 @@ const addStudent = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Update student (Admin)
+ * @route   PUT /api/admin/students/:id
+ * @access  Private (Admin)
+ */
 const updateStudent = async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const { id } = req.params;
     const { full_name, phone, department_id, semester, status } = req.body;
 
     const student = await User.findById(id);
@@ -200,7 +233,7 @@ const updateStudent = async (req, res) => {
     await User.update(id, {
       full_name: full_name ? full_name.trim() : student.full_name,
       phone: phone !== undefined ? phone.trim() : student.phone,
-      department_id: department_id ? parseInt(department_id, 10) : student.department_id,
+      department_id: department_id || student.department_id,
       semester: semester ? parseInt(semester, 10) : student.semester,
       status: status || student.status
     });
@@ -215,9 +248,15 @@ const updateStudent = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Delete or deactivate student (Admin)
+ * @route   DELETE /api/admin/students/:id
+ * @access  Private (Admin)
+ */
 const deleteStudent = async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const { id } = req.params;
+
     const student = await User.findById(id);
     if (!student || student.role !== 'student') {
       return res.status(404).json({ success: false, message: 'Student not found.' });
@@ -243,9 +282,15 @@ const deleteStudent = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Get all faculty members with assigned subjects
+ * @route   GET /api/admin/faculty
+ * @access  Private (Admin)
+ */
 const getFaculty = async (req, res) => {
   try {
     const { department_id, search } = req.query;
+
     const facultyList = await User.findAll({
       role: 'faculty',
       department_id,
@@ -253,11 +298,19 @@ const getFaculty = async (req, res) => {
     });
 
     const facultyWithSubjects = await Promise.all(
-      facultyList.map(async (f) => {
+      facultyList.map(async f => {
         const subjects = await Subject.find({ faculty_id: f.id })
-          .select('id subject_name subject_code semester -_id')
+          .select('subject_name subject_code semester')
           .lean();
-        return { ...f, subjects };
+        return {
+          ...f,
+          subjects: subjects.map(s => ({
+            id: s._id.toString(),
+            subject_name: s.subject_name,
+            subject_code: s.subject_code,
+            semester: s.semester
+          }))
+        };
       })
     );
 
@@ -271,6 +324,11 @@ const getFaculty = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Add new faculty member (Admin)
+ * @route   POST /api/admin/faculty
+ * @access  Private (Admin)
+ */
 const addFaculty = async (req, res) => {
   try {
     const { full_name, email, phone, faculty_id, department_id, password, subject_ids } = req.body;
@@ -302,13 +360,16 @@ const addFaculty = async (req, res) => {
       phone: phone ? phone.trim() : null,
       password_hash,
       role: 'faculty',
-      department_id: parseInt(department_id, 10),
+      department_id,
       faculty_id: faculty_id.trim(),
       status: 'active'
     });
 
     if (Array.isArray(subject_ids) && subject_ids.length > 0) {
-      await Subject.updateMany({ id: { $in: subject_ids.map(Number) } }, { $set: { faculty_id: newId } });
+      const validIds = subject_ids.filter(sid => mongoose.Types.ObjectId.isValid(sid));
+      if (validIds.length > 0) {
+        await Subject.updateMany({ _id: { $in: validIds } }, { $set: { faculty_id: newId } });
+      }
     }
 
     await ActivityLogService.log({
@@ -330,9 +391,14 @@ const addFaculty = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Update faculty member (Admin)
+ * @route   PUT /api/admin/faculty/:id
+ * @access  Private (Admin)
+ */
 const updateFaculty = async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const { id } = req.params;
     const { full_name, phone, department_id, status, subject_ids } = req.body;
 
     const faculty = await User.findById(id);
@@ -343,17 +409,15 @@ const updateFaculty = async (req, res) => {
     await User.update(id, {
       full_name: full_name ? full_name.trim() : faculty.full_name,
       phone: phone !== undefined ? phone.trim() : faculty.phone,
-      department_id: department_id ? parseInt(department_id, 10) : faculty.department_id,
+      department_id: department_id || faculty.department_id,
       status: status || faculty.status
     });
 
     if (Array.isArray(subject_ids)) {
       await Subject.updateMany({ faculty_id: id }, { $set: { faculty_id: null } });
-      if (subject_ids.length > 0) {
-        await Subject.updateMany(
-          { id: { $in: subject_ids.map(Number) } },
-          { $set: { faculty_id: id } }
-        );
+      const validIds = subject_ids.filter(sid => mongoose.Types.ObjectId.isValid(sid));
+      if (validIds.length > 0) {
+        await Subject.updateMany({ _id: { $in: validIds } }, { $set: { faculty_id: id } });
       }
     }
 
@@ -367,9 +431,15 @@ const updateFaculty = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Deactivate or delete faculty member (Admin)
+ * @route   DELETE /api/admin/faculty/:id
+ * @access  Private (Admin)
+ */
 const deleteFaculty = async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const { id } = req.params;
+
     const faculty = await User.findById(id);
     if (!faculty || faculty.role !== 'faculty') {
       return res.status(404).json({ success: false, message: 'Faculty member not found.' });
@@ -396,11 +466,19 @@ const deleteFaculty = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Get activity logs from MongoDB (Admin)
+ * @route   GET /api/admin/logs
+ * @access  Private (Admin)
+ */
 const getActivityLogs = async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 50;
     const logs = await ActivityLogService.findRecent(limit);
-    return res.status(200).json({ success: true, logs });
+    return res.status(200).json({
+      success: true,
+      logs
+    });
   } catch (error) {
     console.error('getActivityLogs error:', error);
     return res.status(500).json({ success: false, message: error.message });

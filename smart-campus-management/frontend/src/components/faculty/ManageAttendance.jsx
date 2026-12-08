@@ -142,7 +142,7 @@ const ManageAttendance = () => {
       }));
 
       const res = await api.post('/attendance/submit', {
-        subject_id: parseInt(selectedSubjectId, 10),
+        subject_id: selectedSubjectId,
         attendance_date: date,
         attendance_records: records
       });

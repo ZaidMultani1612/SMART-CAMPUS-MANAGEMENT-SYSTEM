@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
 
 const feedbackSchema = new mongoose.Schema({
-  studentId: { type: Number, required: true, index: true },
+  studentId: { type: mongoose.Schema.Types.Mixed, required: true, index: true },
   studentName: { type: String, required: false },
   category: {
     type: String,
@@ -22,7 +22,7 @@ class FeedbackService {
   }
 
   static async findByStudentId(studentId) {
-    return await FeedbackModel.find({ studentId: Number(studentId) }).sort({ createdAt: -1 });
+    return await FeedbackModel.find({ studentId: String(studentId) }).sort({ createdAt: -1 });
   }
 
   static async findAll() {

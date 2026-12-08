@@ -83,7 +83,7 @@ const ManageAnnouncements = () => {
       const payload = {
         title: title.trim(),
         description: description.trim(),
-        department_id: departmentId ? parseInt(departmentId, 10) : null,
+        department_id: departmentId || null,
         priority
       };
 

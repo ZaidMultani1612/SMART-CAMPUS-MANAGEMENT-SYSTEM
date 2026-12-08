@@ -104,7 +104,7 @@ const ManageEvents = () => {
         event_date: eventDate,
         event_time: eventTime,
         venue: venue.trim(),
-        department_id: departmentId ? parseInt(departmentId, 10) : null,
+        department_id: departmentId || null,
         maximum_participants: parseInt(maxParticipants, 10) || 100
       };
 

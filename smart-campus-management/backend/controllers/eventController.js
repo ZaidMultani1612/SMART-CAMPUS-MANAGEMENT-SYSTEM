@@ -1,36 +1,43 @@
-const { Event, EventRegistration, UserModel, Department } = require('../models/collections');
-const { nextId } = require('../models/Counter');
+const mongoose = require('mongoose');
+const Event = require('../models/Event');
+const EventRegistration = require('../models/EventRegistration');
 const { ActivityLogService } = require('../models/ActivityLog');
-const { toPlain, byId } = require('../utils/serialize');
 
+/**
+ * @desc    Get all events (public/authenticated)
+ * @route   GET /api/events
+ * @access  Private
+ */
 const getAllEvents = async (req, res) => {
   try {
     const studentId = req.user ? req.user.id : null;
-    const events = await Event.find().sort({ event_date: 1 }).lean();
-    const users = await UserModel.find({ id: { $in: events.map((e) => e.organizer_id) } })
-      .select('id full_name')
+    const events = await Event.find()
+      .populate('organizer_id', 'full_name')
+      .populate('department_id', 'department_name')
+      .sort({ event_date: 1 })
       .lean();
-    const depts = await Department.find({
-      id: { $in: events.map((e) => e.department_id).filter(Boolean) }
-    }).lean();
-    const regs = await EventRegistration.find({ status: 'Registered' }).lean();
-    const uMap = byId(users);
-    const dMap = byId(depts);
 
-    const formatted = events.map((e) => {
-      const registered_count = regs.filter((r) => r.event_id === e.id).length;
-      const is_registered = studentId
-        ? regs.some((r) => r.event_id === e.id && r.student_id === studentId)
-        : false;
-      return {
-        ...toPlain(e),
-        organizer_name: uMap[e.organizer_id] ? uMap[e.organizer_id].full_name : null,
-        department_name: e.department_id && dMap[e.department_id] ? dMap[e.department_id].department_name : null,
-        registered_count,
-        is_registered: Boolean(is_registered),
-        spots_left: Math.max(0, e.maximum_participants - registered_count)
-      };
-    });
+    const formatted = await Promise.all(
+      events.map(async (e) => {
+        const [registered_count, userReg] = await Promise.all([
+          EventRegistration.countDocuments({ event_id: e._id, status: 'Registered' }),
+          studentId
+            ? EventRegistration.exists({ event_id: e._id, student_id: studentId, status: 'Registered' })
+            : Promise.resolve(null)
+        ]);
+        return {
+          ...e,
+          id: e._id.toString(),
+          organizer_id: e.organizer_id ? e.organizer_id._id.toString() : null,
+          organizer_name: e.organizer_id ? e.organizer_id.full_name : 'Campus Organizer',
+          department_id: e.department_id ? e.department_id._id.toString() : null,
+          department_name: e.department_id ? e.department_id.department_name : null,
+          registered_count,
+          is_registered: Boolean(userReg),
+          spots_left: Math.max(0, (e.maximum_participants || 100) - registered_count)
+        };
+      })
+    );
 
     return res.status(200).json({
       success: true,
@@ -42,6 +49,11 @@ const getAllEvents = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Create new event (Admin or Faculty)
+ * @route   POST /api/events
+ * @access  Private (Admin, Faculty)
+ */
 const createEvent = async (req, res) => {
   try {
     const {
@@ -61,16 +73,14 @@ const createEvent = async (req, res) => {
       });
     }
 
-    const eventId = await nextId('events');
-    await Event.create({
-      id: eventId,
+    const created = await Event.create({
       title: title.trim(),
       description: description ? description.trim() : null,
       event_date,
       event_time,
       venue: venue.trim(),
       organizer_id: req.user.id,
-      department_id: department_id ? parseInt(department_id, 10) : null,
+      department_id: department_id && mongoose.Types.ObjectId.isValid(department_id) ? department_id : null,
       maximum_participants: maximum_participants ? parseInt(maximum_participants, 10) : 100
     });
 
@@ -85,7 +95,7 @@ const createEvent = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: 'Event created successfully.',
-      eventId
+      eventId: created._id.toString()
     });
   } catch (error) {
     console.error('createEvent error:', error);
@@ -93,9 +103,30 @@ const createEvent = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Update existing event
+ * @route   PUT /api/events/:id
+ * @access  Private (Admin, Event Organizer)
+ */
 const updateEvent = async (req, res) => {
   try {
-    const eventId = parseInt(req.params.id, 10);
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, message: 'Event not found.' });
+    }
+
+    const existing = await Event.findById(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Event not found.' });
+    }
+
+    if (req.user.role !== 'admin' && existing.organizer_id.toString() !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'You are not authorized to update this event.'
+      });
+    }
+
     const {
       title,
       description,
@@ -106,34 +137,14 @@ const updateEvent = async (req, res) => {
       maximum_participants
     } = req.body;
 
-    const existing = await Event.findOne({ id: eventId }).lean();
-    if (!existing) {
-      return res.status(404).json({ success: false, message: 'Event not found.' });
-    }
-
-    if (req.user.role !== 'admin' && existing.organizer_id !== req.user.id) {
-      return res.status(403).json({
-        success: false,
-        message: 'You are not authorized to update this event.'
-      });
-    }
-
-    await Event.updateOne(
-      { id: eventId },
-      {
-        $set: {
-          title: title || existing.title,
-          description: description !== undefined ? description : existing.description,
-          event_date: event_date || existing.event_date,
-          event_time: event_time || existing.event_time,
-          venue: venue || existing.venue,
-          department_id: department_id !== undefined ? department_id || null : existing.department_id,
-          maximum_participants: maximum_participants
-            ? parseInt(maximum_participants, 10)
-            : existing.maximum_participants
-        }
-      }
-    );
+    existing.title = title || existing.title;
+    if (description !== undefined) existing.description = description;
+    existing.event_date = event_date || existing.event_date;
+    existing.event_time = event_time || existing.event_time;
+    existing.venue = venue || existing.venue;
+    if (department_id !== undefined) existing.department_id = department_id || null;
+    if (maximum_participants) existing.maximum_participants = parseInt(maximum_participants, 10);
+    await existing.save();
 
     return res.status(200).json({
       success: true,
@@ -145,23 +156,32 @@ const updateEvent = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Delete event
+ * @route   DELETE /api/events/:id
+ * @access  Private (Admin, Event Organizer)
+ */
 const deleteEvent = async (req, res) => {
   try {
-    const eventId = parseInt(req.params.id, 10);
-    const existing = await Event.findOne({ id: eventId }).lean();
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, message: 'Event not found.' });
+    }
+
+    const existing = await Event.findById(id);
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Event not found.' });
     }
 
-    if (req.user.role !== 'admin' && existing.organizer_id !== req.user.id) {
+    if (req.user.role !== 'admin' && existing.organizer_id.toString() !== req.user.id) {
       return res.status(403).json({
         success: false,
         message: 'You are not authorized to delete this event.'
       });
     }
 
-    await Event.deleteOne({ id: eventId });
-    await EventRegistration.deleteMany({ event_id: eventId });
+    await EventRegistration.deleteMany({ event_id: id });
+    await Event.deleteOne({ _id: id });
 
     await ActivityLogService.log({
       userId: req.user.id,
@@ -181,45 +201,48 @@ const deleteEvent = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Get registered students for an event
+ * @route   GET /api/events/:id/registrations
+ * @access  Private (Admin, Faculty)
+ */
 const getEventRegistrations = async (req, res) => {
   try {
-    const eventId = parseInt(req.params.id, 10);
-    const event = await Event.findOne({ id: eventId }).lean();
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, message: 'Event not found.' });
+    }
+
+    const event = await Event.findById(id).lean();
     if (!event) {
       return res.status(404).json({ success: false, message: 'Event not found.' });
     }
 
-    const registrations = await EventRegistration.find({ event_id: eventId })
+    const regs = await EventRegistration.find({ event_id: id })
+      .populate({
+        path: 'student_id',
+        select: 'full_name email student_id semester department_id',
+        populate: { path: 'department_id', select: 'department_name' }
+      })
       .sort({ registration_date: -1 })
       .lean();
-    const students = await UserModel.find({ id: { $in: registrations.map((r) => r.student_id) } })
-      .select('-password_hash')
-      .lean();
-    const depts = await Department.find({
-      id: { $in: students.map((s) => s.department_id).filter(Boolean) }
-    }).lean();
-    const stMap = byId(students);
-    const dMap = byId(depts);
 
-    const rows = registrations.map((r) => {
-      const u = stMap[r.student_id];
-      return {
-        registration_id: r.id,
-        registration_date: r.registration_date,
-        status: r.status,
-        student_id: u ? u.id : r.student_id,
-        full_name: u ? u.full_name : null,
-        email: u ? u.email : null,
-        roll_number: u ? u.student_id : null,
-        semester: u ? u.semester : null,
-        department_name: u && u.department_id && dMap[u.department_id] ? dMap[u.department_id].department_name : null
-      };
-    });
+    const registrations = regs.map(r => ({
+      registration_id: r._id.toString(),
+      registration_date: r.registration_date,
+      status: r.status,
+      student_id: r.student_id ? r.student_id._id.toString() : null,
+      full_name: r.student_id ? r.student_id.full_name : 'Unknown',
+      email: r.student_id ? r.student_id.email : '',
+      roll_number: r.student_id ? r.student_id.student_id : '',
+      semester: r.student_id ? r.student_id.semester : null,
+      department_name: r.student_id?.department_id?.department_name || null
+    }));
 
     return res.status(200).json({
       success: true,
-      event: toPlain(event),
-      registrations: rows
+      event: { ...event, id: event._id.toString() },
+      registrations
     });
   } catch (error) {
     console.error('getEventRegistrations error:', error);

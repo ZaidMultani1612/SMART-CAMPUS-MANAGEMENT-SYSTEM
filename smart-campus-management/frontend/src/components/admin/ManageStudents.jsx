@@ -117,7 +117,7 @@ const ManageStudents = () => {
         const res = await api.put(`/admin/students/${editingStudent.id}`, {
           full_name: fullName.trim(),
           phone: phone.trim(),
-          department_id: parseInt(departmentId, 10),
+          department_id: departmentId,
           semester: parseInt(semester, 10),
           status
         });
@@ -135,7 +135,7 @@ const ManageStudents = () => {
           email: email.trim().toLowerCase(),
           phone: phone.trim(),
           student_id: studentId.trim(),
-          department_id: parseInt(departmentId, 10),
+          department_id: departmentId,
           semester: parseInt(semester, 10),
           password: password || 'password123'
         });

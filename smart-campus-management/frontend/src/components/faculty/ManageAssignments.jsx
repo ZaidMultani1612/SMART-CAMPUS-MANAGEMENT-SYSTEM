@@ -78,7 +78,7 @@ const ManageAssignments = () => {
       const res = await api.post('/assignments', {
         title: title.trim(),
         description: description.trim(),
-        subject_id: parseInt(subjectId, 10),
+        subject_id: subjectId,
         due_date: dueDate
       });
 

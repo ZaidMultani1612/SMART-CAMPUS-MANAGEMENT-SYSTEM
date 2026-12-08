@@ -1,8 +1,14 @@
-const { Subject, Attendance, UserModel } = require('../models/collections');
-const { nextId } = require('../models/Counter');
+const mongoose = require('mongoose');
+const Attendance = require('../models/Attendance');
+const Subject = require('../models/Subject');
+const User = require('../models/User');
 const { ActivityLogService } = require('../models/ActivityLog');
-const { byId } = require('../utils/serialize');
 
+/**
+ * @desc    Get eligible students to take attendance for (by department, semester, subject)
+ * @route   GET /api/attendance/students
+ * @access  Private (Faculty, Admin)
+ */
 const getStudentsForAttendance = async (req, res) => {
   try {
     const { department_id, semester, subject_id, date } = req.query;
@@ -14,37 +20,41 @@ const getStudentsForAttendance = async (req, res) => {
       });
     }
 
-    if (req.user.role === 'faculty' && req.user.department_id !== parseInt(department_id, 10)) {
+    if (req.user.role === 'faculty' && String(req.user.department_id) !== String(department_id)) {
       return res.status(403).json({
         success: false,
         message: 'You are only authorized to manage attendance for your own department.'
       });
     }
 
-    const students = await UserModel.find({
+    const students = await User.Model.find({
       role: 'student',
-      department_id: Number(department_id),
+      department_id,
       semester: Number(semester),
       status: 'active'
     })
-      .select('id full_name student_id email semester -_id')
+      .select('full_name student_id email semester')
       .sort({ student_id: 1 })
       .lean();
 
-    let recordedMap = {};
-    if (subject_id && date) {
+    const recordedMap = {};
+    if (subject_id && date && mongoose.Types.ObjectId.isValid(subject_id)) {
       const existingRecords = await Attendance.find({
-        subject_id: Number(subject_id),
+        subject_id,
         attendance_date: date
       }).lean();
-      existingRecords.forEach((r) => {
-        recordedMap[r.student_id] = r.status;
+      existingRecords.forEach(r => {
+        recordedMap[r.student_id.toString()] = r.status;
       });
     }
 
-    const studentsWithStatus = students.map((s) => ({
-      ...s,
-      status: recordedMap[s.id] || 'Present'
+    const studentsWithStatus = students.map(s => ({
+      id: s._id.toString(),
+      full_name: s.full_name,
+      student_id: s.student_id,
+      email: s.email,
+      semester: s.semester,
+      status: recordedMap[s._id.toString()] || 'Present'
     }));
 
     return res.status(200).json({
@@ -58,6 +68,11 @@ const getStudentsForAttendance = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Submit or update bulk attendance
+ * @route   POST /api/attendance/submit
+ * @access  Private (Faculty, Admin)
+ */
 const submitAttendance = async (req, res) => {
   try {
     const { subject_id, attendance_date, attendance_records } = req.body;
@@ -70,41 +85,33 @@ const submitAttendance = async (req, res) => {
       });
     }
 
-    const subject = await Subject.findOne({ id: Number(subject_id) }).lean();
+    if (!mongoose.Types.ObjectId.isValid(subject_id)) {
+      return res.status(404).json({ success: false, message: 'Subject not found.' });
+    }
+
+    const subject = await Subject.findById(subject_id);
     if (!subject) {
       return res.status(404).json({ success: false, message: 'Subject not found.' });
     }
 
-    if (req.user.role === 'faculty' && subject.faculty_id !== facultyId) {
+    if (req.user.role === 'faculty' && String(subject.faculty_id) !== String(facultyId)) {
       return res.status(403).json({
         success: false,
         message: 'You are only authorized to mark attendance for subjects assigned to you.'
       });
     }
 
-    for (const record of attendance_records) {
-      const studentId = record.student_id;
-      const status = ['Present', 'Absent', 'Late'].includes(record.status) ? record.status : 'Present';
-      const existing = await Attendance.findOne({
-        student_id: studentId,
-        subject_id: Number(subject_id),
-        attendance_date
-      });
-      if (existing) {
-        existing.status = status;
-        existing.faculty_id = facultyId;
-        await existing.save();
-      } else {
-        await Attendance.create({
-          id: await nextId('attendance'),
-          student_id: studentId,
-          subject_id: Number(subject_id),
-          faculty_id: facultyId,
-          attendance_date,
-          status
-        });
-      }
-    }
+    await Promise.all(
+      attendance_records.map(record => {
+        const studentId = record.student_id;
+        const status = ['Present', 'Absent', 'Late'].includes(record.status) ? record.status : 'Present';
+        return Attendance.findOneAndUpdate(
+          { student_id: studentId, subject_id, attendance_date },
+          { $set: { status, faculty_id: facultyId } },
+          { upsert: true, new: true }
+        );
+      })
+    );
 
     await ActivityLogService.log({
       userId: facultyId,
@@ -124,48 +131,60 @@ const submitAttendance = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Get attendance history and dates marked
+ * @route   GET /api/attendance/history
+ * @access  Private (Faculty, Admin)
+ */
 const getAttendanceHistory = async (req, res) => {
   try {
     const { subject_id, start_date, end_date } = req.query;
     const match = {};
 
-    if (subject_id) match.subject_id = Number(subject_id);
-    if (start_date) match.attendance_date = { ...(match.attendance_date || {}), $gte: start_date };
-    if (end_date) match.attendance_date = { ...(match.attendance_date || {}), $lte: end_date };
-    if (req.user.role === 'faculty') match.faculty_id = req.user.id;
+    if (subject_id && mongoose.Types.ObjectId.isValid(subject_id)) {
+      match.subject_id = new mongoose.Types.ObjectId(subject_id);
+    }
+    if (start_date || end_date) {
+      match.attendance_date = {};
+      if (start_date) match.attendance_date.$gte = start_date;
+      if (end_date) match.attendance_date.$lte = end_date;
+    }
+    if (req.user.role === 'faculty') {
+      match.faculty_id = new mongoose.Types.ObjectId(req.user.id);
+    }
 
-    const rows = await Attendance.find(match).sort({ attendance_date: -1 }).lean();
-    const subjects = await Subject.find({ id: { $in: [...new Set(rows.map((r) => r.subject_id))] } }).lean();
-    const faculty = await UserModel.find({ id: { $in: [...new Set(rows.map((r) => r.faculty_id))] } })
-      .select('id full_name')
+    const records = await Attendance.find(match)
+      .populate('subject_id', 'subject_name subject_code')
+      .populate('faculty_id', 'full_name')
+      .sort({ attendance_date: -1 })
       .lean();
-    const sMap = byId(subjects);
-    const fMap = byId(faculty);
 
-    const grouped = {};
-    for (const a of rows) {
-      const key = `${a.attendance_date}|${a.subject_id}|${a.faculty_id}`;
-      if (!grouped[key]) {
-        const subj = sMap[a.subject_id];
-        grouped[key] = {
-          attendance_date: a.attendance_date,
-          subject_id: a.subject_id,
-          subject_name: subj ? subj.subject_name : null,
-          subject_code: subj ? subj.subject_code : null,
+    const grouped = new Map();
+    for (const r of records) {
+      const subId = r.subject_id ? r.subject_id._id.toString() : 'unknown';
+      const facName = r.faculty_id ? r.faculty_id.full_name : 'Faculty';
+      const key = `${r.attendance_date}_${subId}_${facName}`;
+      if (!grouped.has(key)) {
+        grouped.set(key, {
+          attendance_date: r.attendance_date,
+          subject_id: subId,
+          subject_name: r.subject_id ? r.subject_id.subject_name : 'Unknown',
+          subject_code: r.subject_id ? r.subject_id.subject_code : '',
           total_marked: 0,
           present_count: 0,
           absent_count: 0,
           late_count: 0,
-          faculty_name: fMap[a.faculty_id] ? fMap[a.faculty_id].full_name : null
-        };
+          faculty_name: facName
+        });
       }
-      grouped[key].total_marked += 1;
-      if (a.status === 'Present') grouped[key].present_count += 1;
-      if (a.status === 'Absent') grouped[key].absent_count += 1;
-      if (a.status === 'Late') grouped[key].late_count += 1;
+      const item = grouped.get(key);
+      item.total_marked += 1;
+      if (r.status === 'Present') item.present_count += 1;
+      else if (r.status === 'Absent') item.absent_count += 1;
+      else if (r.status === 'Late') item.late_count += 1;
     }
 
-    const history = Object.values(grouped).slice(0, 50);
+    const history = Array.from(grouped.values()).slice(0, 50);
 
     return res.status(200).json({
       success: true,

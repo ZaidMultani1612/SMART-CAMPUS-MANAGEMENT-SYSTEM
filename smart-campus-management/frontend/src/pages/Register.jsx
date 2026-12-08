@@ -83,7 +83,7 @@ const Register = () => {
         email: email.trim().toLowerCase(),
         phone: phone.trim(),
         role,
-        department_id: departmentId ? parseInt(departmentId, 10) : null,
+        department_id: departmentId || null,
         student_id: role === 'student' ? studentId.trim() : null,
         faculty_id: role === 'faculty' ? facultyId.trim() : null,
         semester: role === 'student' ? parseInt(semester, 10) : null,

@@ -1,81 +1,79 @@
 const User = require('../models/User');
-const {
-  Subject,
-  Attendance,
-  Assignment,
-  AssignmentSubmission,
-  Announcement,
-  UserModel
-} = require('../models/collections');
+const Subject = require('../models/Subject');
+const Assignment = require('../models/Assignment');
+const AssignmentSubmission = require('../models/AssignmentSubmission');
+const Attendance = require('../models/Attendance');
+const Announcement = require('../models/Announcement');
 const { ActivityLogService } = require('../models/ActivityLog');
-const { toPlain, byId } = require('../utils/serialize');
 
+/**
+ * @desc    Get faculty dashboard stats and recent data
+ * @route   GET /api/faculty/dashboard
+ * @access  Private (Faculty)
+ */
 const getDashboard = async (req, res) => {
   try {
     const facultyId = req.user.id;
     const departmentId = req.user.department_id;
 
-    const stuCount = await UserModel.countDocuments({
-      role: 'student',
-      department_id: departmentId,
-      status: 'active'
-    });
-    const subCount = await Subject.countDocuments({ faculty_id: facultyId });
-    const assignCount = await Assignment.countDocuments({ faculty_id: facultyId, status: 'Active' });
+    const [totalStudents, assignedSubjectsRaw, activeAssignments, attRecords] = await Promise.all([
+      departmentId
+        ? User.Model.countDocuments({ role: 'student', department_id: departmentId, status: 'active' })
+        : Promise.resolve(0),
+      Subject.find({ faculty_id: facultyId }).lean(),
+      Assignment.countDocuments({ faculty_id: facultyId, status: 'Active' }),
+      Attendance.find({ faculty_id: facultyId }).lean()
+    ]);
 
-    const attRows = await Attendance.find({ faculty_id: facultyId }).lean();
-    const totalRecords = attRows.length;
-    const presentRecords = attRows.filter((a) => a.status === 'Present').length;
+    const totalRecords = attRecords.length;
+    const presentRecords = attRecords.filter(a => a.status === 'Present').length;
     const avgAttendance = totalRecords > 0 ? Math.round((presentRecords / totalRecords) * 100) : 0;
 
-    const recentAssignmentDocs = await Assignment.find({ faculty_id: facultyId })
+    const recentAssignDocs = await Assignment.find({ faculty_id: facultyId })
+      .populate('subject_id', 'subject_name subject_code')
       .sort({ created_at: -1 })
       .limit(5)
       .lean();
-    const subjectsForAssign = await Subject.find({
-      id: { $in: recentAssignmentDocs.map((a) => a.subject_id) }
-    }).lean();
-    const sMap = byId(subjectsForAssign);
+
     const recentAssignments = await Promise.all(
-      recentAssignmentDocs.map(async (a) => {
-        const submissions_count = await AssignmentSubmission.countDocuments({ assignment_id: a.id });
-        const subj = sMap[a.subject_id];
+      recentAssignDocs.map(async a => {
+        const submissions_count = await AssignmentSubmission.countDocuments({ assignment_id: a._id });
         return {
-          ...toPlain(a),
-          subject_name: subj ? subj.subject_name : null,
-          subject_code: subj ? subj.subject_code : null,
+          ...a,
+          id: a._id.toString(),
+          subject_name: a.subject_id ? a.subject_id.subject_name : '',
+          subject_code: a.subject_id ? a.subject_id.subject_code : '',
           submissions_count
         };
       })
     );
 
-    const recentAnnouncementDocs = await Announcement.find({
-      $or: [{ department_id: departmentId }, { department_id: null }]
-    })
+    const annFilter = departmentId ? { $or: [{ department_id: departmentId }, { department_id: null }] } : {};
+    const recentAnnDocs = await Announcement.find(annFilter)
+      .populate('author_id', 'full_name')
       .sort({ published_at: -1 })
       .limit(5)
       .lean();
-    const authors = await UserModel.find({
-      id: { $in: recentAnnouncementDocs.map((a) => a.author_id) }
-    })
-      .select('id full_name')
-      .lean();
-    const aMap = byId(authors);
-    const recentAnnouncements = recentAnnouncementDocs.map((a) => ({
-      ...toPlain(a),
-      author_name: aMap[a.author_id] ? aMap[a.author_id].full_name : null
+
+    const recentAnnouncements = recentAnnDocs.map(a => ({
+      ...a,
+      id: a._id.toString(),
+      author_name: a.author_id ? a.author_id.full_name : 'Admin'
     }));
 
-    const assignedSubjects = await Subject.find({ faculty_id: facultyId })
-      .select('id subject_name subject_code semester -_id')
-      .lean();
+    const assignedSubjects = assignedSubjectsRaw.map(s => ({
+      id: s._id.toString(),
+      subject_name: s.subject_name,
+      subject_code: s.subject_code,
+      semester: s.semester
+    }));
 
     return res.status(200).json({
       success: true,
       stats: {
-        totalStudents: stuCount,
-        subjectsCount: subCount,
-        activeAssignments: assignCount,
+        totalStudents,
+        subjectsCount: assignedSubjects.length,
+        activeAssignments,
         avgAttendance,
         totalClassesConducted: totalRecords
       },
@@ -89,18 +87,26 @@ const getDashboard = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Get faculty profile with assigned subjects
+ * @route   GET /api/faculty/profile
+ * @access  Private (Faculty)
+ */
 const getProfile = async (req, res) => {
   try {
     const faculty = await User.findById(req.user.id);
-    const subjects = await Subject.find({ faculty_id: req.user.id })
-      .select('id subject_name subject_code semester -_id')
-      .lean();
+    const subjects = await Subject.find({ faculty_id: req.user.id }).lean();
 
     return res.status(200).json({
       success: true,
       profile: {
         ...faculty,
-        assigned_subjects: subjects
+        assigned_subjects: subjects.map(s => ({
+          id: s._id.toString(),
+          subject_name: s.subject_name,
+          subject_code: s.subject_code,
+          semester: s.semester
+        }))
       }
     });
   } catch (error) {
@@ -109,6 +115,11 @@ const getProfile = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Update faculty profile personal information
+ * @route   PUT /api/faculty/profile
+ * @access  Private (Faculty)
+ */
 const updateProfile = async (req, res) => {
   try {
     const { phone, avatar } = req.body;
@@ -140,6 +151,11 @@ const updateProfile = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Get students from faculty's department (with semester filter & search)
+ * @route   GET /api/faculty/students
+ * @access  Private (Faculty)
+ */
 const getDepartmentStudents = async (req, res) => {
   try {
     const departmentId = req.user.department_id;
@@ -148,36 +164,37 @@ const getDepartmentStudents = async (req, res) => {
     const filter = { role: 'student', department_id: departmentId };
     if (semester) filter.semester = Number(semester);
     if (search) {
-      const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const regex = new RegExp(search.trim(), 'i');
       filter.$or = [{ full_name: regex }, { student_id: regex }, { email: regex }];
     }
 
-    const students = await UserModel.find(filter)
-      .select('-password_hash')
+    const students = await User.Model.find(filter)
+      .populate('department_id', 'department_name')
       .sort({ semester: 1, student_id: 1 })
       .lean();
-    const dept = await require('../models/collections').Department.findOne({ id: departmentId }).lean();
-    const attendance = await Attendance.find({ student_id: { $in: students.map((s) => s.id) } }).lean();
 
-    const formatted = students.map((s) => {
-      const rows = attendance.filter((a) => a.student_id === s.id);
-      const tot = rows.length;
-      const att = rows.filter((a) => a.status === 'Present').length;
-      return {
-        id: s.id,
-        full_name: s.full_name,
-        email: s.email,
-        phone: s.phone,
-        student_id: s.student_id,
-        semester: s.semester,
-        status: s.status,
-        created_at: s.created_at,
-        department_name: dept ? dept.department_name : null,
-        total_classes: tot,
-        classes_attended: att,
-        attendance_percentage: tot > 0 ? Math.round((att / tot) * 100) : 100
-      };
-    });
+    const formatted = await Promise.all(
+      students.map(async s => {
+        const [total_classes, classes_attended] = await Promise.all([
+          Attendance.countDocuments({ student_id: s._id }),
+          Attendance.countDocuments({ student_id: s._id, status: 'Present' })
+        ]);
+        return {
+          id: s._id.toString(),
+          full_name: s.full_name,
+          email: s.email,
+          phone: s.phone,
+          student_id: s.student_id,
+          semester: s.semester,
+          status: s.status,
+          created_at: s.created_at,
+          department_name: s.department_id ? s.department_id.department_name : null,
+          total_classes,
+          classes_attended,
+          attendance_percentage: total_classes > 0 ? Math.round((classes_attended / total_classes) * 100) : 100
+        };
+      })
+    );
 
     return res.status(200).json({
       success: true,
@@ -189,11 +206,21 @@ const getDepartmentStudents = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Get assigned subjects for dropdowns
+ * @route   GET /api/faculty/assigned-subjects
+ * @access  Private (Faculty)
+ */
 const getAssignedSubjects = async (req, res) => {
   try {
-    const subjects = await Subject.find({ faculty_id: req.user.id })
-      .select('id subject_name subject_code semester department_id -_id')
-      .lean();
+    const docs = await Subject.find({ faculty_id: req.user.id }).lean();
+    const subjects = docs.map(s => ({
+      id: s._id.toString(),
+      subject_name: s.subject_name,
+      subject_code: s.subject_code,
+      semester: s.semester,
+      department_id: s.department_id ? s.department_id.toString() : null
+    }));
 
     return res.status(200).json({
       success: true,
